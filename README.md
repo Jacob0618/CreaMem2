@@ -7,6 +7,7 @@ with the **mem0 QA prompt** (Gemini 2.5 Flash *or* GPT-4.1-mini), judged by an L
 
 On LoCoMo (10 conversations, 1540 non-adversarial QA) this reaches **~88–93%** LLM-judge accuracy
 depending on backbone, at **~2.3–2.9k retrieval tokens / question**.
+这个代码是完整流程，包含了读image的部分，但是在locomo上实测带image准度实际上不如不带image所以不存在各模型组件之间信息量不平的的情况仅作声明并且sota的值是不带image测的如果需要复现实验结果可以把image关掉
 
 ---
 
