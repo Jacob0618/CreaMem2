@@ -1,0 +1,38 @@
+# ── secrets (NEVER commit) ──
+.env
+*.env
+*api_key*
+*secret*
+
+# ── data / caches / results (large, machine-specific) ──
+*.pkl
+*.faiss
+ingest_cache*/
+cache_v2*/
+img_cache*/
+.rerank_cache/
+secom_seg_cache/
+results/
+results*.tsv
+logs/
+*.log
+.pdftxt/
+devset*.json
+locomo*.json
+
+# ── model / HF caches ──
+.cache/
+*.bin
+*.safetensors
+
+# ── python ──
+__pycache__/
+*.pyc
+*.pyo
+.ipynb_checkpoints/
+.venv/
+venv/
+
+# ── os ──
+.DS_Store
+Thumbs.db
