@@ -1,38 +1,59 @@
-# ── secrets (NEVER commit) ──
+# Credentials
 .env
 *.env
 *api_key*
 *secret*
 
-# ── data / caches / results (large, machine-specific) ──
+# Benchmark data, generated caches, and results
+data/
+datasets/
+outputs/
+results/
+results*/
+logs/
+cache/
+caches/
+checkpoints/
 *.pkl
+*.pickle
+*.sqlite
+*.sqlite3
 *.faiss
+*.jsonl.tmp
+.rerank_cache/
 ingest_cache*/
 cache_v2*/
 img_cache*/
-.rerank_cache/
 secom_seg_cache/
-results/
-results*.tsv
-logs/
-*.log
-.pdftxt/
 devset*.json
 locomo*.json
 
-# ── model / HF caches ──
+# Model and framework caches
 .cache/
 *.bin
 *.safetensors
 
-# ── python ──
+# Python
 __pycache__/
 *.pyc
 *.pyo
+.pytest_cache/
+.mypy_cache/
 .ipynb_checkpoints/
 .venv/
 venv/
 
-# ── os ──
+# LaTeX build products
+*.aux
+*.bbl
+*.blg
+*.fdb_latexmk
+*.fls
+*.log
+*.out
+*.synctex.gz
+
+# Submission archives and operating-system files
+*.zip
 .DS_Store
 Thumbs.db

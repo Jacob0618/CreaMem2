@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Industrial SOTA push: build V2 cache, then eval dp_rerank at top-30/50/70
+# Build the V2 cache, then evaluate final reranking cutoffs 30, 50, and 70.
 # with mem0 QA + mem0 lenient judge. Fully separate from the paper baseline.
 set -euo pipefail
 cd "$(dirname "$0")"

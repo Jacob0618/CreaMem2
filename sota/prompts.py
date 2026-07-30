@@ -1,4 +1,4 @@
-"""SOTA-push prompts (industrial, SEPARATE from paper baseline).
+"""Prompts used by the released LoCoMo reference pipeline.
 
 Three prompts:
   INGEST_PROMPT_V2  - 20-turn batch -> (batch_summary, atomic_facts). mem0-style MAX-COVERAGE

@@ -1,5 +1,5 @@
 """
-Auto Research v2 harness — pluggable memory system eval on LoCoMo conv-26.
+Legacy pluggable-memory evaluation harness for LoCoMo.
 
 Each experiment provides 2 callables:
   ingest(turns: List[dict]) -> List[memory_entry]   # called once per 20-turn batch
@@ -33,8 +33,8 @@ HERE = Path(__file__).resolve().parent
 RESULTS_DIR = HERE / "results"
 RESULTS_DIR.mkdir(exist_ok=True)
 
-# Load .env (GEMINI_API_KEY)
-_env = HERE.parent.parent / ".env"
+# Load an optional repository-local .env. Exported variables take precedence.
+_env = HERE / ".env"
 if _env.exists():
     try:
         from dotenv import load_dotenv
@@ -48,14 +48,14 @@ if _env.exists():
                 if k and v and k not in os.environ:
                     os.environ[k] = v
 
-LOCOMO_PATH = r"C:\Users\86139\Desktop\MIRIX\MIRIX1\eval\data\locomo10.json"
+LOCOMO_PATH = Path(os.environ.get("LOCOMO_PATH", HERE / "data" / "locomo10.json"))
 CONV_ID = "conv-26"
 BATCH_TURNS = 20
 TOP_K = 20
 BACKBONE = os.environ.get("MGTM_BACKBONE", "gemini-2.5-flash")
 JUDGE_MODEL = os.environ.get("MGTM_JUDGE_MODEL", "gemini-2.5-pro")
 JUDGE_PROVIDER = os.environ.get("MGTM_JUDGE_PROVIDER", "google_ai")
-JUDGE_SCRIPT = Path(r"C:\Users\86139\Desktop\MIRIX\MIRIX1\eval\judge_memgas.py")
+JUDGE_SCRIPT = Path(os.environ.get("MGTM_JUDGE_SCRIPT", HERE / "judge_memgas.py"))
 
 CATEGORY_MAP = {1: "single-hop", 2: "multi-hop", 3: "temporal", 4: "open-domain", 5: "adversarial"}
 
@@ -76,6 +76,10 @@ def load_conv26():
 
 def load_conv(conv_id):
     """Load any conv by sample_id (e.g. 'conv-26', 'conv-30', ...)."""
+    if not LOCOMO_PATH.exists():
+        raise FileNotFoundError(
+            f"LoCoMo data not found at {LOCOMO_PATH}. Set LOCOMO_PATH to locomo10.json."
+        )
     ds = json.load(open(LOCOMO_PATH, encoding="utf-8"))
     for conv in ds:
         if str(conv.get("sample_id", "")).strip() == conv_id:
@@ -268,7 +272,7 @@ def run_experiment(name, ingest_fn, retrieve_fn, fmt_fn=None, limit=None, conv_i
         "name": name,
         "judge_J": round(acc, 2),
         "judge_model": JUDGE_MODEL,
-        # legacy alias for back-compat (was misleadingly named — judge is gemini-2.5-pro, not gpt-4o)
+        # Legacy alias retained for compatibility with older result readers.
         "4o_J": round(acc, 2),
         "N": tot,
         "avg_qa_tokens": round(avg_tok),

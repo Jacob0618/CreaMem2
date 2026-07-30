@@ -1,10 +1,4 @@
-"""
-Shared helpers for round-1 experiments.
-
-Uses Gemini API exclusively (only key available in .env):
-  - Chat (extraction + QA): gemini-2.5-flash via OpenAI-compatible endpoint
-  - Embeddings: gemini-embedding-001 (3072-dim) via native google-genai SDK
-"""
+"""Shared Gemini clients, embeddings, similarity, and BM25 utilities."""
 import os
 import re
 import math
@@ -15,7 +9,7 @@ from pathlib import Path
 import numpy as np
 
 # Load .env from project root
-_proj_root = Path(__file__).resolve().parents[3]
+_proj_root = Path(__file__).resolve().parents[1]
 _env_path = _proj_root / ".env"
 if _env_path.exists():
     try:
@@ -100,7 +94,7 @@ def embed_one(text, model=EMB_MODEL):
     h = hashlib.md5(text.encode("utf-8", errors="ignore")).hexdigest()
     if h in _emb_cache:
         return _emb_cache[h]
-    # Skip empty / whitespace-only — deterministic 400, no point in calling
+    # Skip empty or whitespace-only input; the API rejects it deterministically.
     if not text or not str(text).strip():
         v = np.zeros(EMB_DIM, dtype=np.float32)
         _emb_cache[h] = v
@@ -136,7 +130,7 @@ def embed_batch(texts, model=EMB_MODEL, batch_size=100):
     """Batched Gemini embeddings.
 
     Policy:
-      - Empty strings: skipped (zero vector) — won't trigger 400.
+      - Empty strings: skipped (zero vector) and never sent to the API.
       - Deterministic 4xx on batch: fall back to per-item to isolate bad input.
       - Transient errors: fast backoff (1-2s) x5, then defer to _emb_deferred.
     """

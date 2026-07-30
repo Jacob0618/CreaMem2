@@ -1,8 +1,8 @@
-"""SOTA eval: V2 cache + dp_rerank(top-k) + mem0 QA + mem0 lenient judge.
+"""Evaluation: V2 cache + reranking + mem0 QA + mem0 lenient judge.
 
 Separate from the paper pipeline (loop_eval / MemGAS). Compares against the existing
 best 79.35 (which used MemGAS QA+judge) — note the judge differs, so the delta reflects
-the whole industrial pipeline, not an isolated ingest ablation.
+the complete pipeline, not an isolated ingest ablation.
 
 Usage: python eval_sota.py <variant_name> <top_k>
   e.g. python eval_sota.py sota_dp_rerank_30 30
@@ -12,7 +12,7 @@ from pathlib import Path
 from collections import defaultdict
 
 ROOT = Path(__file__).resolve().parent.parent
-for p in ("autoresearch_loop", "experiments", "full_locomo", "research_loop", "."):
+for p in ("experiments", "full_locomo", "research_loop", "."):
     sys.path.insert(0, str(ROOT / p))
 import round3_camp_a_mgtm as base
 import ablations
@@ -103,8 +103,31 @@ def judge(client, question, gold, pred):
             return False
 
 
+def _load_questions():
+    """Build the evaluation list from the public LoCoMo file.
+
+    Older internal runs used a derived ``devset_full.json`` file. Reconstructing
+    the same rows here removes that unpublished intermediate dependency.
+    """
+    rows = []
+    for cache_path in sorted(CACHE.glob("conv-*.pkl")):
+        cid = cache_path.stem
+        conv = load_conv(cid)
+        for qa_item in conv.get("qa", []):
+            category = qa_item.get("category")
+            if category == 5 or str(category).lower() == "adversarial":
+                continue
+            rows.append({
+                "conv": cid,
+                "question": str(qa_item.get("question", "")),
+                "answer": str(qa_item.get("answer", "")),
+                "category": category,
+            })
+    return rows
+
+
 def run(variant, k):
-    dev = json.load(open(ROOT / "research_loop" / "devset_full.json", encoding="utf-8"))
+    dev = _load_questions()
     by_conv = defaultdict(list)
     for d in dev:
         by_conv[d["conv"]].append(d)

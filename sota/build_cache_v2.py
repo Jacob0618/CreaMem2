@@ -9,7 +9,7 @@ import sys, json, pickle, time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-for p in ("autoresearch_loop", "experiments", "research_loop", "."):
+for p in ("experiments", "research_loop", "."):
     sys.path.insert(0, str(ROOT / p))
 import round3_camp_a_mgtm as base
 from harness import load_conv, extract_turn_stream, BATCH_TURNS, chunk

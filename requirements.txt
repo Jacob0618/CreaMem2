@@ -1,12 +1,7 @@
-# Core
-openai>=1.30          # OpenAI-compatible client (Gemini endpoint, OpenRouter, DashScope-compat)
-google-genai>=0.3     # native Gemini embeddings (gemini-embedding-001)
-numpy>=1.24
-python-dateutil>=2.8  # temporal-grounding layer (relative-date resolution)
-python-dotenv>=1.0    # optional .env loading
-
-# Retrieval
-rank-bm25>=0.2        # BM25 lexical channel (if not vendored)
-# qwen3-rerank is called over HTTP (DashScope text-rerank); no extra package needed.
-
-# Optional (image-enhanced ingest reads images via the Gemini API — no local model needed)
+# Tested with Python 3.11. Hosted APIs provide all generative and reranking models.
+google-genai>=1.0,<2
+nltk>=3.8,<4
+numpy>=1.24,<3
+openai>=1.30,<3
+python-dateutil>=2.8,<3
+python-dotenv>=1.0,<2

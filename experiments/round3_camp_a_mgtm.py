@@ -1,15 +1,7 @@
-"""
-Round 3 Camp A — MGTM (Multi-Granular Tree Memory)
+"""Core two-level summary-to-fact memory used by the LoCoMo scripts.
 
-Auto-research provenance:
-  - Researcher selected RAPTOR (arxiv:2401.18059) multi-level tree
-    + GraphRAG (arxiv:2404.16130) multi-granularity summarization.
-  - Architect: 2-level tree (Summary → Fact), 1 LLM call to ingest,
-    1 LLM call (GranularityRouter) to retrieve, then conditional tree drill.
-  - Critic verdict: PROCEED. Novelty pass: True. Predicted Δ: temporal +12,
-    multi +8, open +4, single +2.
-
-Implementation matches Architect's spec verbatim.
+Each write call produces one parent summary and a set of atomic child facts.
+Retrieval can score both granularities while preserving their parent-child link.
 """
 import sys
 import json

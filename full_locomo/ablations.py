@@ -16,7 +16,6 @@ import re
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
-sys.path.insert(0, str(HERE.parent / "autoresearch_loop"))
 sys.path.insert(0, str(HERE.parent / "experiments"))
 sys.path.insert(0, str(HERE.parent))
 

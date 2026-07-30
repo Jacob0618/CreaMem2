@@ -1,0 +1,342 @@
+\documentclass[letterpaper]{article}
+\usepackage[submission]{aaai2027}
+\usepackage{booktabs}
+\usepackage[hyphens]{url}
+\urlstyle{rm}
+\frenchspacing
+
+\pdfinfo{
+/TemplateVersion (2027.1)
+}
+
+\newenvironment{PromptBlock}
+  {\par\smallskip\begingroup\small\ttfamily\raggedright\sloppy}
+  {\par\endgroup\smallskip}
+\newcommand{\PromptText}[1]{\detokenize{#1}}
+
+\title{Multi-Granular Tree Memory\\Supplementary Reproducibility Material}
+\author{Anonymous Submission}
+\affiliations{}
+
+\begin{document}
+\maketitle
+
+\section{Reproduction Scope}
+
+The release provides minimal, self-contained reference runners for
+LongMemEval-s and MemEye. Each runner rebuilds MGTM memory from the public
+benchmark inputs, performs the frozen retrieval procedure, generates answers,
+and applies the corresponding judge. The existing LoCoMo implementation remains
+at the repository root and is not duplicated here. Datasets, API credentials,
+historical caches, and result artifacts are not redistributed. All paths are
+provided by command-line arguments, and credentials are read from environment
+variables or an optional repository-local \texttt{.env} file.
+
+The source of truth for prompt wording and protocol defaults is
+\texttt{benchmarks/longmemeval} and \texttt{benchmarks/memeye}. Both runners
+record the final configuration, prompt hashes, and observable API usage in
+their output artifacts. This supplement documents those executable settings
+and introduces no additional experimental claims.
+
+\section{Runtime Environment}
+
+The reference code was tested with Python 3.11. The root environment uses
+\texttt{google-genai} 1.x, \texttt{openai} 1.x--2.x, \texttt{numpy}
+1.24--2.x, \texttt{nltk} 3.x, \texttt{python-dateutil} 2.x, and
+\texttt{python-dotenv} 1.x. The LongMemEval-s runner itself uses only the
+Python standard library. The MemEye environment declares its additional
+packages separately. Exact installation ranges are listed in
+\texttt{requirements.txt} and \texttt{benchmarks/memeye/requirements.txt}.
+
+Reference runs were orchestrated on a 64-bit Windows host (build
+10.0.26200) with an Intel Core i9-13900HX processor and 32~GB of memory. The
+client also contained an NVIDIA RTX 4060 Laptop GPU, but the released pipeline
+does not require local GPU inference. Generation, embedding, judging, and
+reranking use hosted endpoints; the providers do not expose their server-side
+hardware configurations.
+
+The default services are the Google Generative Language API, DeepSeek v1 API,
+DashScope text-rerank API, and OpenRouter v1 API. Endpoint and model arguments
+remain explicit in the released runners so that equivalent hosted deployments
+can be selected without modifying source code.
+
+\begin{table*}[t]
+\centering
+\small
+\begin{tabular}{lll}
+\toprule
+Benchmark & Role & Hosted model or service \\
+\midrule
+LongMemEval-s & Gemini writer/answerer; judge & Gemini 2.5 Flash; Gemini 3 Flash Preview \\
+LongMemEval-s & DeepSeek writer/answerer; judge & DeepSeek V4 Flash; DeepSeek V4 Pro \\
+LongMemEval-s & Embedding; reranking & Gemini Embedding 001; Qwen3-Rerank \\
+MemEye & Image reader/writer/answerer & Gemini 2.5 Flash Lite \\
+MemEye & Embedding; reranking; open-answer judge & Gemini Embedding 001; Qwen3-Rerank; GPT-5.2 \\
+\bottomrule
+\end{tabular}
+\caption{Hosted components used by the released reference runners. Reasoning is
+disabled or set to the provider's minimum available level.}
+\label{tab:runtime-models}
+\end{table*}
+
+Credentials are supplied as \texttt{GEMINI\_API\_KEY},
+\texttt{DASHSCOPE\_API\_KEY}, \texttt{DEEPSEEK\_API\_KEY} when the DeepSeek
+stack is selected, and \texttt{OPENROUTER\_API\_KEY} for the MemEye GPT-5.2
+judge. No credential value is included in the source or this supplement.
+
+\section{LongMemEval-s Protocol}
+
+\subsection{Data Layout}
+
+The public \texttt{longmemeval\_s.json} file is passed with
+\texttt{--data}. It is a JSON list with one independent item per question and
+the following fields:
+
+\begin{PromptBlock}\PromptText{
+question_id, question_type, question, answer, question_date,
+haystack_dates, haystack_session_ids, haystack_sessions
+}\end{PromptBlock}
+
+The three \texttt{haystack\_*} lists have equal length, and each
+\texttt{haystack\_sessions[i]} value is a list of turns with \texttt{role} and
+\texttt{content} fields. Memory and retrieval are restricted to the haystack
+attached to the current question; no memory is shared across the 500 questions.
+
+\subsection{Frozen Configuration}
+
+Three consecutive sessions form one local tree. One writer call jointly emits
+one parent summary and a softly guided range of 10--70 atomic child facts;
+supported facts are neither padded nor truncated. Retrieval expands the top 20
+summaries and adds the top 40 dense and top 40 BM25 facts. The deduplicated pool
+is densely capped at 240 candidates and Qwen3-Rerank retains 30 facts. Dense
+retrieval uses \texttt{gemini-embedding-001} at its native 3,072 dimensions.
+BM25 uses $k_1=1.5$ and $b=0.75$.
+The primary results are means over three independent full runs. Because the
+hosted endpoints expose no traceable seed, repetitions use distinct output
+directories rather than nominal seed values.
+
+\subsection{Prompts}
+
+The displays below reproduce \texttt{benchmarks/longmemeval/prompts.py}.
+Placeholders are replaced at runtime.
+
+\paragraph{Writer.}
+\begin{PromptBlock}\PromptText{
+You analyze a batch of {unit_count} dialogue {unit_label} and emit a 2-level memory.
+Output STRICT JSON: {"batch_summary": "<3-4 sentence summary of main events/topics>",
+                     "atomic_facts": ["<fact 1>", "<fact 2>", ...]}.
+CRITICAL - TIME PHRASES:
+You MUST preserve verbatim relative time expressions exactly as spoken in the atomic_facts.
+NEVER normalize them to absolute dates:
+  "last Friday" stays "last Friday"
+  "two weeks ago" stays "two weeks ago"
+  "yesterday" / "today" / "next Tuesday" stays as-is
+  "10 years ago" stays "10 years ago"
+The downstream system needs these phrases for temporal reasoning.
+You MAY include the speaker-turn timestamp in parentheses for absolute reference, e.g.:
+  "Melanie went to the pottery workshop last Friday (said on 2023-07-15 evening)"
+For the batch_summary: 3-4 sentences capturing the narrative arc and main entities/events. Include the date range of the batch if known.
+For atomic_facts: 10-70 atomic statements, ~10-25 words each, resolved pronouns, preserving verbatim time phrases.
+For LongMemEval memory, prioritize user-specific experiences, attributes, preferences, plans, decisions, and recommendations that may be asked about later. Compress long general-purpose explanations or enumerated how-to lists into a small number of faithful topic-level facts instead of creating one fact per list item.
+Dialogue batch:
+{batch}
+}\end{PromptBlock}
+
+\paragraph{Answer.}
+The rendered template is the system message, and the question is repeated as
+the user message.
+\begin{PromptBlock}\PromptText{
+You are an intelligent dialog bot. You will be shown History Dialogs. Please read, memorize, and understand the given Dialogs, then generate one concise, coherent and helpful response for the Question.
+History Dialogs: {context}
+Question Date: {qdate}
+Question: {question}
+}\end{PromptBlock}
+
+\paragraph{Judge.}
+\begin{PromptBlock}\PromptText{
+I will give you a question, a reference answer, and a response from a model. Please answer [[yes]] if the response contains the reference answer. Otherwise, answer [[no]]. If the response is equivalent to the correct answer or contains all the intermediate steps to get the reference answer, you should also answer [[yes]]. If the response only contains a subset of the information required by the answer, answer [[no]].
+Question: {question}
+Reference answer: {reference}
+Response: {predicted}
+}\end{PromptBlock}
+
+\paragraph{Reranker instruction.}
+\begin{PromptBlock}\PromptText{
+Given a question about a conversation, retrieve dialogue facts that answer it, attending to dates and time.
+}\end{PromptBlock}
+
+\section{MemEye Protocol}
+
+\subsection{Data Layout and Configuration}
+
+The public MemEye root is passed with \texttt{--data-root} and retains the
+benchmark directory structure:
+
+\begin{PromptBlock}\PromptText{
+data/
+  dialog/
+    Brand_Memory_Test.json
+    Brand_Memory_Test_Open.json
+    ...
+  image/
+    Brand_Memory_Test/
+      ...
+}\end{PromptBlock}
+
+The runner discovers every non-\texttt{concat\_} task pair unless explicit task
+names are given. Gemini 2.5 Flash Lite reads each image directly. An image
+caption can condition on the nine most recent captions and up to two older
+10-caption summaries. Complete rounds are packed chronologically without
+splitting a round; each local tree contains at most ten images and ten rounds.
+Separate completions produce its parent summary and atomic child facts.
+
+Retrieval expands the top 10 summaries and adds the top 20 dense and top 20
+BM25 facts. The union is capped at 500 candidates, after which Qwen3-Rerank
+retains $K=100$. Open answers use BLEU-1 and GPT-5.2 judging. Multiple-choice
+exact match is averaged over the four option rotations supplied by MemEye.
+When a question includes a benchmark-provided image, that image is passed to
+the answer model together with the retrieved memory context.
+Three answer-generation and judging runs are made with memory and retrieval
+fixed.
+
+\subsection{Prompts}
+
+The following prompts reproduce \texttt{benchmarks/memeye/prompts.py}.
+
+\paragraph{Image reader.}
+\begin{PromptBlock}\PromptText{
+You are reading one image for a long-term multimodal memory system.
+Generate a dense, structured caption that preserves visually observable evidence for future memory questions.
+Requirements:
+1. Describe the current image from its pixels. Previous captions are context for continuity and change detection only.
+2. Record the background or scene, concrete entities, exact colors, counts, materials, textures, and distinguishing attributes.
+3. Transcribe legible text, labels, numbers, dates, brand names, chart values, and interface strings.
+4. Preserve spatial relations, object attachment, occlusion, and relative positions.
+5. For stateful scenes, record the current state and changes from earlier images. Preserve card hands, dashboard metrics, route landmarks, and room layouts when present.
+6. Mark uncertain details briefly and never fabricate hidden or illegible content.
+Use compact sections: overview; background/setting; text and numbers; inventory and counts; spatial relations; state/change clues; uncertainty.
+Do not answer any future question.
+}\end{PromptBlock}
+
+\paragraph{Caption-history summary.}
+\begin{PromptBlock}\PromptText{
+Summarize this chronological window of image captions for reading later images from the same MemEye task.
+Preserve image order and file names, recurring entity identities, exact labels, colors, counts, positions, and state changes. Distinguish similar but unrelated entities. Output JSON only:
+{"caption_summary": "..."}
+CAPTION WINDOW:
+{window}
+}\end{PromptBlock}
+
+\paragraph{Parent summary.}
+\begin{PromptBlock}\PromptText{
+Write one concise routing summary for a chronological MemEye write unit.
+Mention the date/session span, main entities and images, and important state changes. Keep exact details in the child facts. Output JSON only:
+{"batch_summary": "..."}
+WRITE UNIT:
+{batch}
+}\end{PromptBlock}
+
+\paragraph{Child facts.}
+\begin{PromptBlock}\PromptText{
+Extract high-recall atomic memory facts from one chronological MemEye write unit.
+The input contains dialogue and captions generated directly from the images. Treat image captions as primary visual evidence. Each fact must be a complete, independently answerable sentence and must retain its source date, session, round, image file or image id whenever available.
+Extraction rules:
+- Preserve the chronological image-order labels and write explicit first/last, before/after, transition, and current-versus-earlier facts when supported.
+- Extract both dialogue facts and visual facts. Do not turn a question, guess, or unsupported interpretation into a visual fact.
+- Preserve exact visible text, colors, backgrounds, counts, positions, materials, textures, object identities, UI values, chart values, map landmarks, game/card state, and changes.
+- Avoid vague facts such as "a dashboard is shown" when the caption contains answerable values or layout details.
+- Keep similar images separate when they differ in text, color, count, position, identity, attachment, or state.
+- For repeated comparable images, include concise comparison or aggregate facts only when directly supported.
+- Prefer high recall: a meaningful multi-image write unit should yield enough facts to preserve each image's queryable evidence.
+Return JSON only:
+{"atomic_facts": ["anchored fact 1", "anchored fact 2"]}
+WRITE UNIT:
+{batch}
+}\end{PromptBlock}
+
+\paragraph{Open-answer QA.}
+\begin{PromptBlock}\PromptText{
+Answer a MemEye question using only the supplied memory context.
+Do not invent facts or assume access to image pixels at answer time. Be precise and concise. For counting questions, return only the number. For yes/no questions, begin with Yes or No. Otherwise answer in one or two short sentences.
+MEMORY CONTEXT:
+{context}
+QUESTION: {question}
+ANSWER:
+}\end{PromptBlock}
+
+\paragraph{Multiple-choice QA.}
+\begin{PromptBlock}\PromptText{
+Answer a MemEye multiple-choice question using only the supplied memory context.
+Choose the best grounded option and return only its letter (A, B, C, or D).
+MEMORY CONTEXT:
+{context}
+QUESTION: {question}
+OPTIONS:
+{options}
+ANSWER:
+}\end{PromptBlock}
+
+\paragraph{Judge.}
+\begin{PromptBlock}\PromptText{
+You are an impartial judge evaluating long-term-memory question answering. Compare the assistant answer with the reference answer and assign one score from 0, 0.25, 0.5, 0.75, or 1.
+Use semantic equivalence rather than surface form. Exact numeric answers and yes/no polarity must be correct. Identity, chronology, relation, and multi-item questions must identify the requested entity, order, relation, or set. Do not reward fluent but unsupported text.
+Return only JSON with fields "score" and "reasoning". Keep the reasoning short.
+Question: {question}
+Reference answer: {ground_truth}
+Assistant answer: {model_output}
+}\end{PromptBlock}
+
+\paragraph{Reranker instruction.}
+\begin{PromptBlock}\PromptText{
+Rank long-term multimodal memory facts by direct support for the question. Prefer facts containing the requested entity and exact attribute, value, count, relation, date, state, or option text. Preserve useful image anchors, OCR, colors, spatial relations, state snapshots, dashboard metrics, card states, and route landmarks.
+}\end{PromptBlock}
+
+\section{Execution Commands}
+
+The following commands are run from the repository root. The validation modes
+make no model calls.
+
+\paragraph{LongMemEval-s validation and smoke run.}
+\begin{PromptBlock}\PromptText{
+python benchmarks/longmemeval/run.py --validate-only --data /path/to/longmemeval_s.json
+python benchmarks/longmemeval/run.py --provider gemini --data /path/to/longmemeval_s.json --output outputs/lme-smoke --cache-dir .cache/lme --smoke
+}\end{PromptBlock}
+
+\paragraph{LongMemEval-s full runs.}
+\begin{PromptBlock}\PromptText{
+python benchmarks/longmemeval/run.py --provider gemini --data /path/to/longmemeval_s.json --output outputs/lme-gemini --cache-dir .cache/lme
+python benchmarks/longmemeval/run.py --provider deepseek --data /path/to/longmemeval_s.json --output outputs/lme-deepseek --cache-dir .cache/lme
+}\end{PromptBlock}
+
+\paragraph{MemEye validation, smoke, and full runs.}
+\begin{PromptBlock}\PromptText{
+python -m benchmarks.memeye.run --validate-only
+python -m benchmarks.memeye.run --data-root /path/to/MemEye --cache-dir .cache/memeye-smoke --output outputs/memeye-smoke.json --smoke
+python -m benchmarks.memeye.run --data-root /path/to/MemEye --cache-dir .cache/memeye --output outputs/memeye-full.json --format both --runs 3 --top-k 100
+}\end{PromptBlock}
+
+Each LongMemEval-s output directory contains \texttt{config.json},
+\texttt{rows.jsonl}, and \texttt{summary.json}. The MemEye runner writes one
+JSON artifact containing its configuration, prompt hashes, task-level rows,
+and aggregate metrics. Cache and output directories can be placed outside the
+source tree when assembling the anonymous submission archive.
+
+\section{Reproducibility Checklist Map}
+
+\paragraph{Implementation and data.}
+The two benchmark directories contain commented runners, public-data schemas,
+validation checks, final hyperparameters, and exact prompt modules.
+
+\paragraph{Environment and repetitions.}
+Version-bounded dependencies and hosted services are listed above. Writers and
+answerers use temperature zero where supported; reasoning is disabled or set
+to the provider's minimum available level. The hosted APIs expose no traceable
+seed; repeated runs therefore use separate outputs.
+
+\paragraph{Metrics, artifacts, and privacy.}
+The runners save per-question predictions, judge outputs, prompt hashes,
+protocol settings, provider-reported token ledgers with completeness metadata,
+and aggregate summaries. Credentials are excluded from logs and the anonymous
+archive.
+
+\end{document}

@@ -7,7 +7,7 @@ import os, json, time, hashlib, urllib.request, urllib.error
 from pathlib import Path
 
 def _load_project_env():
-    # common.py loads ~/.env (parents[3]); the DashScope key lives in the project-root .env.
+    # Load an optional repository-local .env when the key is not already exported.
     if os.environ.get("DASHSCOPE_API_KEY"):
         return
     env = Path(__file__).resolve().parent.parent / ".env"
@@ -28,8 +28,10 @@ _load_project_env()
 URL = "https://dashscope.aliyuncs.com/api/v1/services/rerank/text-rerank/text-rerank"
 MODEL = "qwen3-rerank"
 MAX_DOCS = 500            # DashScope qwen3-rerank hard cap
-_CACHE_DIR = Path(__file__).resolve().parent / ".rerank_cache"
-_CACHE_DIR.mkdir(exist_ok=True)
+_CACHE_DIR = Path(
+    os.environ.get("MGTM_RERANK_CACHE", Path(__file__).resolve().parent / ".rerank_cache")
+)
+_CACHE_DIR.mkdir(parents=True, exist_ok=True)
 _mem = {}
 
 
