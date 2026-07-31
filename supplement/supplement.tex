@@ -9,10 +9,28 @@
 /TemplateVersion (2027.1)
 }
 
-\newenvironment{PromptBlock}
+\definecolor{PromptHeader}{gray}{0.82}
+\definecolor{PromptBorder}{gray}{0.48}
+\newsavebox{\PromptBoxSave}
+
+\newenvironment{CodeBlock}
   {\par\smallskip\begingroup\small\ttfamily\raggedright\sloppy}
   {\par\endgroup\smallskip}
+\newenvironment{PromptBox}[1]
+  {%
+    \par\smallskip\noindent
+    \begin{lrbox}{\PromptBoxSave}%
+    \begin{minipage}{\dimexpr\linewidth-2\fboxsep-2\fboxrule\relax}%
+    \noindent\colorbox{PromptHeader}{%
+      \parbox{\dimexpr\linewidth-2\fboxsep\relax}{\strut\bfseries #1}}%
+    \par\smallskip
+    \begingroup\fontsize{9}{9}\selectfont\ttfamily\raggedright\sloppy
+  }
+  {\par\endgroup\end{minipage}\end{lrbox}%
+   \fcolorbox{PromptBorder}{white}{\usebox{\PromptBoxSave}}\par\smallskip}
 \newcommand{\PromptText}[1]{\detokenize{#1}}
+\renewcommand{\thetable}{S\arabic{table}}
+\renewcommand{\thefigure}{S\arabic{figure}}
 
 \title{Multi-Granular Tree Memory\\Supplementary Reproducibility Material}
 \author{Anonymous Submission}
@@ -36,7 +54,111 @@ The source of truth for prompt wording and protocol defaults is
 \texttt{benchmarks/longmemeval} and \texttt{benchmarks/memeye}. Both runners
 record the final configuration, prompt hashes, and observable API usage in
 their output artifacts. This supplement documents those executable settings
-and introduces no additional experimental claims.
+and reports the secondary analyses referenced by the main paper.
+
+\section{Additional LoCoMo Results}
+
+\subsection{Secondary Automatic Metrics}
+
+Table~\ref{tab:locomo-supplemental-results}(a) reports overlap-based metrics from
+the reference Gemini LoCoMo run used for the component and operating-point
+analyses in the main paper.
+
+\begin{table*}[t]
+\centering
+\small
+\setlength{\tabcolsep}{4.5pt}
+\begin{tabular*}{\textwidth}{@{\extracolsep{\fill}}lrrrrrr@{}}
+\toprule
+Method & F1 & BLEU-4 & ROUGE-1 & ROUGE-2 & ROUGE-L & BERTScore \\
+\midrule
+RAPTOR & 26.76 & 6.46 & 27.48 & 13.84 & 25.62 & 88.04 \\
+HippoRAG 2 & 25.52 & 6.53 & 26.33 & 13.27 & 24.67 & 87.90 \\
+HyperMem & 26.78 & 6.01 & 27.50 & 13.34 & 25.43 & 88.12 \\
+Mem0 & 25.30 & 5.62 & 26.01 & 12.67 & 24.04 & 87.92 \\
+A-MEM & 21.94 & 4.90 & 22.71 & 10.86 & 21.05 & 87.35 \\
+RecurSum & 17.75 & 3.09 & 18.85 & 6.62 & 17.32 & 87.08 \\
+MemGAS & 19.20 & 4.53 & 20.21 & 9.28 & 18.84 & 86.96 \\
+Full Context & \textbf{28.86} & \textbf{7.33} & \textbf{29.58} & \textbf{15.27} & \textbf{27.72} & \textbf{88.45} \\
+Naive RAG & 21.17 & 5.28 & 22.04 & 10.59 & 20.67 & 87.17 \\
+SeCom & 26.02 & 7.24 & 26.93 & 14.76 & 25.16 & 87.92 \\
+\midrule
+\textbf{MGTM} & 27.21 & 6.04 & 27.97 & 13.75 & 25.78 & 88.14 \\
+\bottomrule
+\end{tabular*}
+\par\medskip
+\begin{minipage}[t]{0.47\textwidth}
+\centering
+\textbf{(b) Stage-wise token accounting (millions)}\par\smallskip
+\begin{tabular*}{\linewidth}{@{\extracolsep{\fill}}lrrr@{}}
+\toprule
+Method & Write & QA & Total \\
+\midrule
+Full Context & 0.000 & 40.330 & 40.330 \\
+Naive RAG & 0.000 & 3.390 & 3.390 \\
+Mem0 & 27.321 & 2.037 & 29.359 \\
+A-MEM & 8.870 & 4.120 & 12.990 \\
+MemoryOS & 6.510 & 4.430 & 10.940 \\
+SimpleMem & 6.261 & 2.487 & 8.748 \\
+LightMem & 2.990 & 1.402 & 4.391 \\
+\midrule
+\textbf{MGTM} & \textbf{0.666} & 3.502 & \textbf{4.168} \\
+\bottomrule
+\end{tabular*}
+\end{minipage}
+\hfill
+\begin{minipage}[t]{0.47\textwidth}
+\centering
+\textbf{(c) Chronological grouping control}\par\smallskip
+\begin{tabular*}{\linewidth}{@{\extracolsep{\fill}}lrrrr@{}}
+\toprule
+Grouping & Run 1 & Run 2 & Run 3 & Mean $\pm$ s.d. \\
+\midrule
+Chronological & 79.35 & 80.06 & 79.22 & $79.55\pm0.45$ \\
+Shuffled & 73.70 & 74.29 & 75.78 & $74.59\pm1.07$ \\
+\bottomrule
+\end{tabular*}
+\end{minipage}
+\caption{Supplementary LoCoMo results. Panel (a) reports secondary automatic
+QA metrics for the reference run; values are percentages, F1 is token-level
+F1, and ROUGE and BERTScore report F1. Panel (b) reports write-stage generative
+and answer-stage input tokens for the reference Gemini run. Panel (c) reports
+Judge-J accuracy (\%); every run uses 299 writer calls and 398,511 writer-input
+tokens.}
+\label{tab:locomo-supplemental-results}
+\end{table*}
+
+\subsection{Stage-Wise Token Accounting}
+
+Table~\ref{tab:locomo-supplemental-results}(b) gives the numerical source for the
+construction-cost comparison in the main paper. Write counts generative tokens
+used to construct memory, whereas QA counts answer-stage input tokens.
+
+\subsection{Chronological Grouping Control}
+
+The matched control preserves the original group-size pattern, source turns,
+writer calls, and writer-input tokens while reassigning turn membership within
+each conversation. Table~\ref{tab:locomo-supplemental-results}(c) lists the three runs
+behind the aggregate comparison in the main paper.
+
+\section{Qualitative Retrieval Cases}
+
+Two verified saved examples illustrate how summary expansion preserves
+co-written local evidence and how timestamped facts support temporal grounding
+and memory updates.
+
+\paragraph{LoCoMo temporal case.}
+For ``When did Caroline go to the LGBTQ support group?'', a selected parent
+covers Caroline's 8 May account. Its co-written child records that she went
+``yesterday,'' normalized to \texttt{2023-05-07}. MGTM answers 7 May 2023,
+matching the reference (artifact row \texttt{conv-26:0000}).
+
+\paragraph{LongMemEval-s update case.}
+For ``How much time do I dedicate to coding exercises each day?'', the
+retrieved facts contain both the earlier one-hour state on 20 May and the later
+two-hour update on 29 May 2023. MGTM selects the later state and answers
+``about two hours,'' matching the reference (artifact row
+\texttt{lme:cc5ded98}).
 
 \section{Runtime Environment}
 
@@ -60,29 +182,60 @@ DashScope text-rerank API, and OpenRouter v1 API. Endpoint and model arguments
 remain explicit in the released runners so that equivalent hosted deployments
 can be selected without modifying source code.
 
-\begin{table*}[t]
-\centering
-\small
-\begin{tabular}{lll}
-\toprule
-Benchmark & Role & Hosted model or service \\
-\midrule
-LongMemEval-s & Gemini writer/answerer; judge & Gemini 2.5 Flash; Gemini 3 Flash Preview \\
-LongMemEval-s & DeepSeek writer/answerer; judge & DeepSeek V4 Flash; DeepSeek V4 Pro \\
-LongMemEval-s & Embedding; reranking & Gemini Embedding 001; Qwen3-Rerank \\
-MemEye & Image reader/writer/answerer & Gemini 2.5 Flash Lite \\
-MemEye & Embedding; reranking; open-answer judge & Gemini Embedding 001; Qwen3-Rerank; GPT-5.2 \\
-\bottomrule
-\end{tabular}
-\caption{Hosted components used by the released reference runners. Reasoning is
-disabled or set to the provider's minimum available level.}
-\label{tab:runtime-models}
-\end{table*}
+\paragraph{Hosted models.}
+LongMemEval-s uses Gemini 2.5 Flash with Gemini 3 Flash Preview judging, or
+DeepSeek V4 Flash with DeepSeek V4 Pro judging. MemEye uses Gemini 2.5 Flash
+Lite for image reading, writing, and answering, and GPT-5.2 for open-answer
+judging. Both benchmarks use Gemini Embedding 001 and Qwen3-Rerank. Reasoning
+is disabled or set to the provider's minimum available level.
 
 Credentials are supplied as \texttt{GEMINI\_API\_KEY},
 \texttt{DASHSCOPE\_API\_KEY}, \texttt{DEEPSEEK\_API\_KEY} when the DeepSeek
 stack is selected, and \texttt{OPENROUTER\_API\_KEY} for the MemEye GPT-5.2
 judge. No credential value is included in the source or this supplement.
+
+\section{LoCoMo Prompt Templates}
+
+The following boxes reproduce the prompts used by the stringent LoCoMo
+pipeline. Brace-delimited fields are substituted at runtime. LongMemEval-s
+uses the same QA and judge templates.
+
+\begin{PromptBox}{LoCoMo Writer Prompt}\PromptText{
+You analyze a batch of {unit_count} dialogue {unit_label} and emit a 2-level memory.
+Output STRICT JSON: {"batch_summary": "<3-4 sentence summary of main events/topics>",
+                     "atomic_facts": ["<fact 1>", "<fact 2>", ...]}.
+CRITICAL - TIME PHRASES:
+You MUST preserve verbatim relative time expressions exactly as spoken in the atomic_facts.
+NEVER normalize them to absolute dates:
+  "last Friday" stays "last Friday"
+  "two weeks ago" stays "two weeks ago"
+  "yesterday" / "today" / "next Tuesday" stays as-is
+  "10 years ago" stays "10 years ago"
+The downstream system needs these phrases for temporal reasoning.
+You MAY include the speaker-turn timestamp in parentheses for absolute reference, e.g.:
+  "Melanie went to the pottery workshop last Friday (said on 2023-07-15 evening)"
+For the batch_summary: 3-4 sentences capturing the narrative arc and main entities/events. Include the date range of the batch if known.
+For atomic_facts: {fact_guidance}, ~10-25 words each, resolved pronouns, preserving verbatim time phrases.
+Dialogue batch:
+{batch}
+}\end{PromptBox}
+
+\begin{PromptBox}{LoCoMo and LongMemEval-s QA Prompt}\PromptText{
+You are an intelligent dialog bot. You will be shown History Dialogs. Please read, memorize, and understand the given Dialogs, then generate one concise, coherent and helpful response for the Question.
+History Dialogs: {context}
+Question Date: {qdate}
+Question: {question}
+}\end{PromptBox}
+
+The rendered QA template is the system message, and the question is repeated
+as the user message.
+
+\begin{PromptBox}{LoCoMo and LongMemEval-s Judge Prompt}\PromptText{
+I will give you a question, a reference answer, and a response from a model. Please answer [[yes]] if the response contains the reference answer. Otherwise, answer [[no]]. If the response is equivalent to the correct answer or contains all the intermediate steps to get the reference answer, you should also answer [[yes]]. If the response only contains a subset of the information required by the answer, answer [[no]].
+Question: {question}
+Reference answer: {reference}
+Response: {predicted}
+}\end{PromptBox}
 
 \section{LongMemEval-s Protocol}
 
@@ -92,10 +245,10 @@ The public \texttt{longmemeval\_s.json} file is passed with
 \texttt{--data}. It is a JSON list with one independent item per question and
 the following fields:
 
-\begin{PromptBlock}\PromptText{
+\begin{CodeBlock}\PromptText{
 question_id, question_type, question, answer, question_date,
 haystack_dates, haystack_session_ids, haystack_sessions
-}\end{PromptBlock}
+}\end{CodeBlock}
 
 The three \texttt{haystack\_*} lists have equal length, and each
 \texttt{haystack\_sessions[i]} value is a list of turns with \texttt{role} and
@@ -120,8 +273,7 @@ directories rather than nominal seed values.
 The displays below reproduce \texttt{benchmarks/longmemeval/prompts.py}.
 Placeholders are replaced at runtime.
 
-\paragraph{Writer.}
-\begin{PromptBlock}\PromptText{
+\begin{PromptBox}{LongMemEval-s Writer Prompt}\PromptText{
 You analyze a batch of {unit_count} dialogue {unit_label} and emit a 2-level memory.
 Output STRICT JSON: {"batch_summary": "<3-4 sentence summary of main events/topics>",
                      "atomic_facts": ["<fact 1>", "<fact 2>", ...]}.
@@ -140,30 +292,11 @@ For atomic_facts: 10-70 atomic statements, ~10-25 words each, resolved pronouns,
 For LongMemEval memory, prioritize user-specific experiences, attributes, preferences, plans, decisions, and recommendations that may be asked about later. Compress long general-purpose explanations or enumerated how-to lists into a small number of faithful topic-level facts instead of creating one fact per list item.
 Dialogue batch:
 {batch}
-}\end{PromptBlock}
+}\end{PromptBox}
 
-\paragraph{Answer.}
-The rendered template is the system message, and the question is repeated as
-the user message.
-\begin{PromptBlock}\PromptText{
-You are an intelligent dialog bot. You will be shown History Dialogs. Please read, memorize, and understand the given Dialogs, then generate one concise, coherent and helpful response for the Question.
-History Dialogs: {context}
-Question Date: {qdate}
-Question: {question}
-}\end{PromptBlock}
-
-\paragraph{Judge.}
-\begin{PromptBlock}\PromptText{
-I will give you a question, a reference answer, and a response from a model. Please answer [[yes]] if the response contains the reference answer. Otherwise, answer [[no]]. If the response is equivalent to the correct answer or contains all the intermediate steps to get the reference answer, you should also answer [[yes]]. If the response only contains a subset of the information required by the answer, answer [[no]].
-Question: {question}
-Reference answer: {reference}
-Response: {predicted}
-}\end{PromptBlock}
-
-\paragraph{Reranker instruction.}
-\begin{PromptBlock}\PromptText{
+\begin{PromptBox}{LongMemEval-s Reranker Instruction}\PromptText{
 Given a question about a conversation, retrieve dialogue facts that answer it, attending to dates and time.
-}\end{PromptBlock}
+}\end{PromptBox}
 
 \section{MemEye Protocol}
 
@@ -172,7 +305,7 @@ Given a question about a conversation, retrieve dialogue facts that answer it, a
 The public MemEye root is passed with \texttt{--data-root} and retains the
 benchmark directory structure:
 
-\begin{PromptBlock}\PromptText{
+\begin{CodeBlock}\PromptText{
 data/
   dialog/
     Brand_Memory_Test.json
@@ -181,7 +314,7 @@ data/
   image/
     Brand_Memory_Test/
       ...
-}\end{PromptBlock}
+}\end{CodeBlock}
 
 The runner discovers every non-\texttt{concat\_} task pair unless explicit task
 names are given. Gemini 2.5 Flash Lite reads each image directly. An image
@@ -203,8 +336,7 @@ fixed.
 
 The following prompts reproduce \texttt{benchmarks/memeye/prompts.py}.
 
-\paragraph{Image reader.}
-\begin{PromptBlock}\PromptText{
+\begin{PromptBox}{MemEye Image-Reader Prompt}\PromptText{
 You are reading one image for a long-term multimodal memory system.
 Generate a dense, structured caption that preserves visually observable evidence for future memory questions.
 Requirements:
@@ -216,28 +348,25 @@ Requirements:
 6. Mark uncertain details briefly and never fabricate hidden or illegible content.
 Use compact sections: overview; background/setting; text and numbers; inventory and counts; spatial relations; state/change clues; uncertainty.
 Do not answer any future question.
-}\end{PromptBlock}
+}\end{PromptBox}
 
-\paragraph{Caption-history summary.}
-\begin{PromptBlock}\PromptText{
+\begin{PromptBox}{MemEye Caption-History Summary Prompt}\PromptText{
 Summarize this chronological window of image captions for reading later images from the same MemEye task.
 Preserve image order and file names, recurring entity identities, exact labels, colors, counts, positions, and state changes. Distinguish similar but unrelated entities. Output JSON only:
 {"caption_summary": "..."}
 CAPTION WINDOW:
 {window}
-}\end{PromptBlock}
+}\end{PromptBox}
 
-\paragraph{Parent summary.}
-\begin{PromptBlock}\PromptText{
+\begin{PromptBox}{MemEye Parent-Summary Prompt}\PromptText{
 Write one concise routing summary for a chronological MemEye write unit.
 Mention the date/session span, main entities and images, and important state changes. Keep exact details in the child facts. Output JSON only:
 {"batch_summary": "..."}
 WRITE UNIT:
 {batch}
-}\end{PromptBlock}
+}\end{PromptBox}
 
-\paragraph{Child facts.}
-\begin{PromptBlock}\PromptText{
+\begin{PromptBox}{MemEye Child-Fact Prompt}\PromptText{
 Extract high-recall atomic memory facts from one chronological MemEye write unit.
 The input contains dialogue and captions generated directly from the images. Treat image captions as primary visual evidence. Each fact must be a complete, independently answerable sentence and must retain its source date, session, round, image file or image id whenever available.
 Extraction rules:
@@ -252,20 +381,18 @@ Return JSON only:
 {"atomic_facts": ["anchored fact 1", "anchored fact 2"]}
 WRITE UNIT:
 {batch}
-}\end{PromptBlock}
+}\end{PromptBox}
 
-\paragraph{Open-answer QA.}
-\begin{PromptBlock}\PromptText{
+\begin{PromptBox}{MemEye Open-Answer QA Prompt}\PromptText{
 Answer a MemEye question using only the supplied memory context.
 Do not invent facts or assume access to image pixels at answer time. Be precise and concise. For counting questions, return only the number. For yes/no questions, begin with Yes or No. Otherwise answer in one or two short sentences.
 MEMORY CONTEXT:
 {context}
 QUESTION: {question}
 ANSWER:
-}\end{PromptBlock}
+}\end{PromptBox}
 
-\paragraph{Multiple-choice QA.}
-\begin{PromptBlock}\PromptText{
+\begin{PromptBox}{MemEye Multiple-Choice QA Prompt}\PromptText{
 Answer a MemEye multiple-choice question using only the supplied memory context.
 Choose the best grounded option and return only its letter (A, B, C, or D).
 MEMORY CONTEXT:
@@ -274,22 +401,20 @@ QUESTION: {question}
 OPTIONS:
 {options}
 ANSWER:
-}\end{PromptBlock}
+}\end{PromptBox}
 
-\paragraph{Judge.}
-\begin{PromptBlock}\PromptText{
+\begin{PromptBox}{MemEye GPT-5.2 Judge Prompt}\PromptText{
 You are an impartial judge evaluating long-term-memory question answering. Compare the assistant answer with the reference answer and assign one score from 0, 0.25, 0.5, 0.75, or 1.
 Use semantic equivalence rather than surface form. Exact numeric answers and yes/no polarity must be correct. Identity, chronology, relation, and multi-item questions must identify the requested entity, order, relation, or set. Do not reward fluent but unsupported text.
 Return only JSON with fields "score" and "reasoning". Keep the reasoning short.
 Question: {question}
 Reference answer: {ground_truth}
 Assistant answer: {model_output}
-}\end{PromptBlock}
+}\end{PromptBox}
 
-\paragraph{Reranker instruction.}
-\begin{PromptBlock}\PromptText{
+\begin{PromptBox}{MemEye Reranker Instruction}\PromptText{
 Rank long-term multimodal memory facts by direct support for the question. Prefer facts containing the requested entity and exact attribute, value, count, relation, date, state, or option text. Preserve useful image anchors, OCR, colors, spatial relations, state snapshots, dashboard metrics, card states, and route landmarks.
-}\end{PromptBlock}
+}\end{PromptBox}
 
 \section{Execution Commands}
 
@@ -297,23 +422,23 @@ The following commands are run from the repository root. The validation modes
 make no model calls.
 
 \paragraph{LongMemEval-s validation and smoke run.}
-\begin{PromptBlock}\PromptText{
+\begin{CodeBlock}\PromptText{
 python benchmarks/longmemeval/run.py --validate-only --data /path/to/longmemeval_s.json
 python benchmarks/longmemeval/run.py --provider gemini --data /path/to/longmemeval_s.json --output outputs/lme-smoke --cache-dir .cache/lme --smoke
-}\end{PromptBlock}
+}\end{CodeBlock}
 
 \paragraph{LongMemEval-s full runs.}
-\begin{PromptBlock}\PromptText{
+\begin{CodeBlock}\PromptText{
 python benchmarks/longmemeval/run.py --provider gemini --data /path/to/longmemeval_s.json --output outputs/lme-gemini --cache-dir .cache/lme
 python benchmarks/longmemeval/run.py --provider deepseek --data /path/to/longmemeval_s.json --output outputs/lme-deepseek --cache-dir .cache/lme
-}\end{PromptBlock}
+}\end{CodeBlock}
 
 \paragraph{MemEye validation, smoke, and full runs.}
-\begin{PromptBlock}\PromptText{
+\begin{CodeBlock}\PromptText{
 python -m benchmarks.memeye.run --validate-only
 python -m benchmarks.memeye.run --data-root /path/to/MemEye --cache-dir .cache/memeye-smoke --output outputs/memeye-smoke.json --smoke
 python -m benchmarks.memeye.run --data-root /path/to/MemEye --cache-dir .cache/memeye --output outputs/memeye-full.json --format both --runs 3 --top-k 100
-}\end{PromptBlock}
+}\end{CodeBlock}
 
 Each LongMemEval-s output directory contains \texttt{config.json},
 \texttt{rows.jsonl}, and \texttt{summary.json}. The MemEye runner writes one
