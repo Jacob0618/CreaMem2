@@ -1,0 +1,14 @@
+ARCHIVED SOURCE EXCERPTS: provenance evidence, not a standalone runnable module.
+Source: memeye_cost_research_20260713/profile_refined_route.py
+
+--- Original lines 13-22 ---
+ROUTE = {
+    "Brand_Memory_Test": 30,
+    "Social_Chat_Memory_Test": 30,
+    "Multi-Scene_Visual_Case_Archive_Assistant": 35,
+    "Outdoor_Navigation_Route_Memory_Assistant": 35,
+    "Personal_Health_Dashboard_Assistant": 40,
+    "Card_Playlog_Test": 100,
+    "Cartoon_Entertainment_Companion": 100,
+    "Home_Renovation_Interior_Design": 100,
+}

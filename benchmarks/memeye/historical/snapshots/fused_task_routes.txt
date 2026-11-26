@@ -1,0 +1,8 @@
+ARCHIVED SOURCE EXCERPTS: provenance evidence, not a standalone runnable module.
+Source: memeye_cost_research_20260713/profile_hybrid_fusion_route.py
+
+--- Original lines 10-13 ---
+FUSED_TASKS = {
+    "Social_Chat_Memory_Test",
+    "Outdoor_Navigation_Route_Memory_Assistant",
+}

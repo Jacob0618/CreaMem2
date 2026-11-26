@@ -55,9 +55,9 @@ TOP_K = 20
 BACKBONE = os.environ.get("MGTM_BACKBONE", "gemini-2.5-flash")
 JUDGE_MODEL = os.environ.get("MGTM_JUDGE_MODEL", "gemini-2.5-pro")
 JUDGE_PROVIDER = os.environ.get("MGTM_JUDGE_PROVIDER", "google_ai")
-JUDGE_SCRIPT = Path(os.environ.get("MGTM_JUDGE_SCRIPT", HERE / "judge_memgas.py"))
+JUDGE_SCRIPT = Path(os.environ.get("MGTM_JUDGE_SCRIPT", HERE / "benchmarks" / "locomo" / "judge.py"))
 
-CATEGORY_MAP = {1: "single-hop", 2: "multi-hop", 3: "temporal", 4: "open-domain", 5: "adversarial"}
+CATEGORY_MAP = {1: "multi-hop", 2: "temporal", 3: "open-domain", 4: "single-hop", 5: "adversarial"}
 
 MEMGAS_PROMPT = (
     "You are an intelligent dialog bot. You will be shown History "
@@ -248,7 +248,7 @@ def run_experiment(name, ingest_fn, retrieve_fn, fmt_fn=None, limit=None, conv_i
     subprocess.run([sys.executable, str(JUDGE_SCRIPT),
                     "--input", str(detailed_path),
                     "--judge-provider", JUDGE_PROVIDER,
-                    "--judge-model", JUDGE_MODEL])
+                    "--judge-model", JUDGE_MODEL], check=True)
     judge_elapsed = time.time() - judge_t0
 
     # --- METRICS ---

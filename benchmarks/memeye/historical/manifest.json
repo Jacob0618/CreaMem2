@@ -1,0 +1,97 @@
+{
+  "status": "source-excerpt archive; not an executable exact paper reproduction",
+  "sources": [
+    {
+      "source_sha256": "cbea115904e13c2ef37f608073c497cb66a0a573fd5edad8ecdfe804ab0e6088",
+      "source": "memeye_cost_research_20260713/repeat_reported_memeye.py",
+      "ranges": [
+        "1-8",
+        "32-63",
+        "67-149"
+      ],
+      "archive_file": "snapshots/repeat_reported_memeye.txt",
+      "excerpt_sha256": "d25a273cda10c871069e97eb9a73acda877f4fa74e9adfa37860195466969b81"
+    },
+    {
+      "source_sha256": "eee7ff544ddbb96dc55d24fb912f4bc490668a9b7444abbaa1f51a82dcf92862",
+      "source": "memeye_cost_research_20260713/eval_joint_ingest_tree.py",
+      "ranges": [
+        "38-110"
+      ],
+      "archive_file": "snapshots/eval_joint_ingest_tree.txt",
+      "excerpt_sha256": "3762fd00141006c89a62ee472c6be3aef409c4c7fbd58bcae096b6348f9efe6c"
+    },
+    {
+      "source_sha256": "04fa35ff15100c324ddfb5aa667c51f032d77d1d878d51aadff16fba253a63d6",
+      "source": "memeye_cost_research_20260713/profile_refined_route.py",
+      "ranges": [
+        "13-22"
+      ],
+      "archive_file": "snapshots/open_task_routes.txt",
+      "excerpt_sha256": "e0335c3154f4740ce0887e5327e2d88c0775adb05cfe93c78c6e53e048637ac5"
+    },
+    {
+      "source_sha256": "a175441d4fba6e83344a530134ad784b7ba2c8f980409658dcec4cf3ce80ee2e",
+      "source": "memeye_cost_research_20260713/profile_hybrid_fusion_route.py",
+      "ranges": [
+        "10-13"
+      ],
+      "archive_file": "snapshots/fused_task_routes.txt",
+      "excerpt_sha256": "63f26efdcd6901f339074c15f10943c7f9b122466ab2674ccfa7a5dae784c762"
+    },
+    {
+      "source_sha256": "fbd503a9ad2e718b39691ac4d5c5e36407d37116539b524c1504cb8f2ec2d9d3",
+      "source": "memeye_cost_research_20260713/build_joint_ingest_tree.py",
+      "ranges": [
+        "32-72",
+        "76-130"
+      ],
+      "archive_file": "snapshots/joint_writer.txt",
+      "excerpt_sha256": "0b0dfb2236166d3d635f121d8724f0189dadf215062d841864e29ad378c76878"
+    },
+    {
+      "source_sha256": "98f645b36f4766fded5500bcead7e7713edefceff070ac95058aaf873e5ee0ce",
+      "source": "memeye_cost_research_20260713/src/eval_memeye.py",
+      "ranges": [
+        "76-322",
+        "367-380",
+        "761-820",
+        "1013-1164",
+        "1166-1211",
+        "1242-1260"
+      ],
+      "archive_file": "snapshots/legacy_prompts_and_pipeline.txt",
+      "excerpt_sha256": "6f289d00afa82627aa1d4603cd7d84ed5f4609e1c464cd217835cae6ebdad7bd"
+    },
+    {
+      "source_sha256": "137b940d3b190a580ce4dbd73ce91783fd4969497a3a167802adf73b831bce0a",
+      "source": "memeye_cost_research_20260713/src/run_memeye_aggregator_sweep.py",
+      "ranges": [
+        "75-99",
+        "305-348"
+      ],
+      "archive_file": "snapshots/focused_answer_and_render.txt",
+      "excerpt_sha256": "4766fb21e267cd0b8134cfec68303af2165b61f37d61df0ea4d65500ce8c183c"
+    },
+    {
+      "source_sha256": "a9e0e0e2688b894fedd9eeacfdbb30162e2a65fff0d23da97da50817c77a1251",
+      "source": "memeye_cost_research_20260713/run_structured_fused_trial.py",
+      "ranges": [
+        "24-46"
+      ],
+      "archive_file": "snapshots/structured_fused_prompt.txt",
+      "excerpt_sha256": "f2b3275e5442cd087ebbe82eb7861d9379251cfee42240ccd031b3dcf14350f3"
+    },
+    {
+      "source_sha256": "f81a1f5ef321c29d59532932ed90d4147c766d8d3dbae2784d14c0a5ef2dab3c",
+      "source": "memeye_cost_research_20260713/src/ss_query.py",
+      "ranges": [
+        "27-36",
+        "50-153"
+      ],
+      "archive_file": "snapshots/legacy_retrieval.txt",
+      "excerpt_sha256": "f27eefa93803c7755d4b50b6dff768ac23651259fb8ec690bec208c72ce49259"
+    }
+  ],
+  "excerpt_hash_encoding": "UTF-8, LF line endings, one terminal newline"
+}

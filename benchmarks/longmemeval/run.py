@@ -22,6 +22,7 @@ if __package__:
         DENSE_FACTS,
         EMBEDDING_DIM,
         LongMemEvalMGTM,
+        MemoryProtocol,
         RERANK_TOP_K,
         TOP_SUMMARIES,
         UNITS_PER_TREE,
@@ -36,6 +37,7 @@ else:
         DENSE_FACTS,
         EMBEDDING_DIM,
         LongMemEvalMGTM,
+        MemoryProtocol,
         RERANK_TOP_K,
         TOP_SUMMARIES,
         UNITS_PER_TREE,
@@ -107,15 +109,34 @@ def _sessions(item: Mapping[str, Any]) -> list[tuple[str, list[dict[str, Any]], 
     ]
 
 
-def _memory_fingerprint(item: Mapping[str, Any], stack: ModelStack) -> str:
+def _source_hashes() -> dict[str, str]:
+    """Bind resumed experiments to the implementation, not only the prompts."""
+    root = Path(__file__).resolve().parent
+    return {
+        name: hashlib.sha256((root / name).read_bytes()).hexdigest()
+        for name in ("run.py", "memory.py", "clients.py", "prompts.py")
+    }
+
+
+def _memory_fingerprint(
+    item: Mapping[str, Any], stack: ModelStack,
+    protocol: MemoryProtocol | None = None,
+) -> str:
+    protocol = protocol or MemoryProtocol()
     return _sha256(
         {
             "question_id": str(item["question_id"]),
             "sessions": _sessions(item),
             "writer": stack.writer,
+            "provider": stack.provider,
             "embedding": stack.embedding,
             "write_prompt": WRITE_PROMPT,
-            "sessions_per_tree": UNITS_PER_TREE,
+            "construction_protocol": {
+                "sessions_per_tree": protocol.sessions_per_tree,
+                "embedding_dim": protocol.embedding_dim,
+            },
+            "memory_source_sha256": _source_hashes()["memory.py"],
+            "client_source_sha256": _source_hashes()["clients.py"],
             "fact_guidance": "10-70",
         }
     )
@@ -255,19 +276,21 @@ def _build_or_load_memory(
     cache_dir: Path,
     *,
     rebuild: bool,
+    protocol: MemoryProtocol | None = None,
 ) -> tuple[LongMemEvalMGTM, bool, dict[str, Any] | None, bool]:
-    fingerprint = _memory_fingerprint(item, clients.stack)
+    protocol = protocol or MemoryProtocol()
+    fingerprint = _memory_fingerprint(item, clients.stack, protocol)
     cache_path = (
         cache_dir
         / "memory"
         / clients.stack.provider
         / f"{str(item['question_id'])}_{fingerprint[:16]}.json.gz"
     )
-    memory = LongMemEvalMGTM(clients)
+    memory = LongMemEvalMGTM(clients, protocol)
     if cache_path.exists() and not rebuild:
         cached = _load_gzip_json(cache_path)
         if isinstance(cached, Mapping) and cached.get("cache_version") == 2:
-            memory.load_state_dict(cached["memory_state"])
+            memory.load_state_dict(cached["memory_state"], allow_retrieval_override=True)
             build_usage = cached.get("build_usage")
             build_usage_known = isinstance(build_usage, Mapping)
             return (
@@ -277,11 +300,11 @@ def _build_or_load_memory(
                 build_usage_known,
             )
         # Version-1 caches contain the memory state but no token provenance.
-        memory.load_state_dict(cached)
+        memory.load_state_dict(cached, allow_retrieval_override=True)
         return memory, True, None, False
     before_build = clients.usage.snapshot()
     sessions = _sessions(item)
-    for block in _chunks(sessions, UNITS_PER_TREE):
+    for block in _chunks(sessions, protocol.sessions_per_tree):
         memory.ingest(block)
     build_usage = _usage_delta(clients.usage.snapshot(), before_build)
     _save_gzip_json(
@@ -346,11 +369,21 @@ def _aggregate(rows: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
         by_type[str(row["question_type"])].append(row)
 
     def metrics(group: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
-        correct = sum(int(row.get("correct", 0) or 0) for row in group)
+        successful = [row for row in group if not row.get("error")]
+        correct = sum(int(row.get("correct", 0) or 0) for row in successful)
+        errors = len(group) - len(successful)
         return {
             "questions": len(group),
+            "scored_questions": len(successful),
+            "errors": errors,
             "correct": correct,
-            "accuracy": correct / len(group) if group else None,
+            # Do not silently treat an API failure as an incorrect model answer,
+            # or report success-only accuracy as a completed benchmark score.
+            "accuracy": correct / len(group) if group and not errors else None,
+            "accuracy_on_scored_questions": (
+                correct / len(successful) if successful else None
+            ),
+            "accuracy_lower_bound": correct / len(group) if group else None,
         }
 
     return {
@@ -359,6 +392,57 @@ def _aggregate(rows: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
             key: metrics(value) for key, value in sorted(by_type.items())
         },
     }
+
+
+def _read_rows(path: Path) -> list[dict[str, Any]]:
+    if not path.exists():
+        return []
+    rows = []
+    for line_number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+        if not line.strip():
+            continue
+        try:
+            row = json.loads(line)
+        except json.JSONDecodeError as exc:
+            raise ValueError(f"invalid JSON at {path.name}:{line_number}; preserve and repair the log before resuming") from exc
+        if not isinstance(row, dict) or "question_id" not in row:
+            raise ValueError(f"missing question_id at {path.name}:{line_number}")
+        rows.append(row)
+    return rows
+
+
+def _latest_rows(rows: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
+    """One result per question; a later failed retry cannot erase a success."""
+    by_id: dict[str, dict[str, Any]] = {}
+    for row in rows:
+        key = str(row["question_id"])
+        previous = by_id.get(key)
+        if previous is None or previous.get("error") or not row.get("error"):
+            by_id[key] = dict(row)
+    return list(by_id.values())
+
+
+def _write_rows(path: Path, rows: Sequence[Mapping[str, Any]]) -> None:
+    temporary = path.with_suffix(path.suffix + ".tmp")
+    with temporary.open("w", encoding="utf-8") as handle:
+        for row in rows:
+            handle.write(json.dumps(row, ensure_ascii=False) + "\n")
+    temporary.replace(path)
+
+
+def _check_resume_config(
+    config_path: Path, config: Mapping[str, Any], *, has_results: bool,
+) -> None:
+    if not has_results:
+        return
+    if not config_path.exists():
+        raise SystemExit("existing results have no config.json; use a new output directory")
+    previous = json.loads(config_path.read_text(encoding="utf-8"))
+    if previous != config:
+        raise SystemExit(
+            "existing output uses a different or legacy configuration; choose a new "
+            "--output directory (recommended) or explicitly pass --overwrite"
+        )
 
 
 class _OfflineClients:
@@ -558,6 +642,12 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--writer-model")
     parser.add_argument("--answer-model")
     parser.add_argument("--judge-model")
+    parser.add_argument("--sessions-per-tree", type=int, default=UNITS_PER_TREE)
+    parser.add_argument("--summary-top-k", type=int, default=TOP_SUMMARIES)
+    parser.add_argument("--dense-top-k", type=int, default=DENSE_FACTS)
+    parser.add_argument("--bm25-top-k", type=int, default=BM25_FACTS)
+    parser.add_argument("--candidate-cap", type=int, default=CANDIDATE_CAP)
+    parser.add_argument("--top-k", type=int, default=RERANK_TOP_K)
     return parser
 
 
@@ -565,8 +655,20 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = _parser().parse_args(argv)
     if args.offset < 0 or (args.limit is not None and args.limit <= 0):
         raise SystemExit("--offset must be non-negative and --limit must be positive")
+    try:
+        protocol = MemoryProtocol(
+            sessions_per_tree=args.sessions_per_tree,
+            summary_top_k=args.summary_top_k,
+            dense_top_k=args.dense_top_k,
+            bm25_top_k=args.bm25_top_k,
+            candidate_cap=args.candidate_cap,
+            rerank_top_k=args.top_k,
+        )
+    except ValueError as exc:
+        raise SystemExit(str(exc)) from exc
     if args.validate_only:
         report = _validate_only(args.data.resolve() if args.data else None)
+        report["requested_protocol"] = protocol.as_dict()
         print(json.dumps(report, indent=2, ensure_ascii=False))
         return 0
     if args.data is None or args.output is None or args.cache_dir is None:
@@ -578,6 +680,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     data = _read_dataset(data_path)
     for index, item in enumerate(data):
         _validate_item(item, index)
+    if len({str(item["question_id"]) for item in data}) != len(data):
+        raise SystemExit("dataset contains duplicate question_id values")
     selected = data[args.offset :]
     if args.limit is not None:
         selected = selected[: args.limit]
@@ -595,20 +699,15 @@ def main(argv: Sequence[str] | None = None) -> int:
         embedding=base_stack.embedding,
         reranker=base_stack.reranker,
     )
-    clients = APIClients(cache_dir, stack)
     output_dir.mkdir(parents=True, exist_ok=True)
     rows_path = output_dir / "rows.jsonl"
-    if args.overwrite and rows_path.exists():
-        rows_path.unlink()
-    existing: list[dict[str, Any]] = []
-    if rows_path.exists():
-        for line in rows_path.read_text(encoding="utf-8").splitlines():
-            if line.strip():
-                existing.append(json.loads(line))
-    completed = {str(row["question_id"]) for row in existing}
+    attempts_path = output_dir / "attempts.jsonl"
 
     config = {
         "dataset": str(data_path),
+        "dataset_sha256": hashlib.sha256(data_path.read_bytes()).hexdigest(),
+        "source_sha256": _source_hashes(),
+        "runner_schema": 2,
         "provider": stack.provider,
         "models": {
             "writer": stack.writer,
@@ -618,14 +717,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             "reranker": stack.reranker,
         },
         "protocol": {
-            "sessions_per_tree": UNITS_PER_TREE,
+            **protocol.as_dict(),
             "fact_guidance": "10-70 (soft; facts are not padded or truncated)",
-            "summary_top_k": TOP_SUMMARIES,
-            "dense_top_k": DENSE_FACTS,
-            "bm25_top_k": BM25_FACTS,
-            "candidate_cap": CANDIDATE_CAP,
-            "rerank_top_k": RERANK_TOP_K,
-            "embedding_dim": EMBEDDING_DIM,
         },
         "prompt_sha256": {
             "writer": _sha256(WRITE_PROMPT),
@@ -636,18 +729,29 @@ def main(argv: Sequence[str] | None = None) -> int:
         "slice": {"offset": args.offset, "items": len(selected)},
     }
     config_path = output_dir / "config.json"
-    if rows_path.exists() and config_path.exists() and not args.overwrite:
-        previous_config = json.loads(config_path.read_text(encoding="utf-8"))
-        if previous_config != config:
-            raise SystemExit(
-                "existing output uses a different configuration; choose a new "
-                "--output directory or pass --overwrite"
-            )
+    if not args.overwrite:
+        _check_resume_config(
+            config_path, config,
+            has_results=rows_path.exists() or attempts_path.exists(),
+        )
+    # Validate configuration before loading credentials or making any calls.
+    clients = APIClients(cache_dir, stack)
+    if args.overwrite:
+        _write_rows(rows_path, [])
+        _write_rows(attempts_path, [])
+    existing = _latest_rows([*_read_rows(rows_path), *_read_rows(attempts_path)])
+    selected_ids = {str(item["question_id"]) for item in selected}
+    if any(str(row["question_id"]) not in selected_ids for row in existing):
+        raise SystemExit("existing results contain questions outside the configured slice")
+    completed = {str(row["question_id"]) for row in existing if not row.get("error")}
+    if existing and not attempts_path.exists():
+        _write_rows(attempts_path, existing)
     config_path.write_text(
         json.dumps(config, indent=2, ensure_ascii=False), encoding="utf-8"
     )
 
     new_rows: list[dict[str, Any]] = []
+    fatal_error: Exception | None = None
     for position, item in enumerate(selected, start=1):
         question_id = str(item["question_id"])
         if question_id in completed:
@@ -657,6 +761,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         memory_cache_hit = False
         cached_build_usage: dict[str, Any] | None = None
         cached_build_usage_known = True
+        failure: Exception | None = None
         try:
             (
                 memory,
@@ -664,7 +769,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 cached_build_usage,
                 cached_build_usage_known,
             ) = _build_or_load_memory(
-                item, clients, cache_dir, rebuild=args.rebuild_memory
+                item, clients, cache_dir, rebuild=args.rebuild_memory, protocol=protocol
             )
             question = str(item["question"])
             context = memory.search(question)
@@ -703,7 +808,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 "reference": str(item["answer"]),
                 "response": "",
                 "judge_output": "",
-                "correct": 0,
+                "correct": None,
                 "retrieved_context": "",
                 "retrieved_characters": 0,
                 "sessions": len(item["haystack_sessions"]),
@@ -711,8 +816,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 "memory_stats": {},
                 "error": f"{type(exc).__name__}: {str(exc)[:500]}",
             }
-            if args.fail_fast:
-                raise
+            failure = exc
         live_usage = _usage_delta(clients.usage.snapshot(), usage_before_question)
         usage_complete = True
         incomplete_reason = ""
@@ -727,33 +831,57 @@ def main(argv: Sequence[str] | None = None) -> int:
                 )
         else:
             row_usage = live_usage
+        if row.get("error"):
+            usage_complete = False
+            incomplete_reason = "question failed; failed requests may not expose usage"
         row["usage_delta"] = {
             "provider": stack.provider,
             "complete": usage_complete,
             "incomplete_reason": incomplete_reason,
             "stages": row_usage,
         }
-        with rows_path.open("a", encoding="utf-8") as handle:
+        row["live_usage_delta"] = {
+            "provider": stack.provider,
+            "complete": not bool(row.get("error")),
+            "incomplete_reason": "failed requests may not expose usage" if row.get("error") else "",
+            "stages": live_usage,
+        }
+        with attempts_path.open("a", encoding="utf-8") as handle:
             handle.write(json.dumps(row, ensure_ascii=False) + "\n")
         new_rows.append(row)
+        _write_rows(rows_path, _latest_rows([*existing, *new_rows]))
         print(
             f"[{position}/{len(selected)}] {question_id}: "
             f"correct={row['correct']} error={bool(row['error'])}",
             flush=True,
         )
+        if failure is not None and args.fail_fast:
+            fatal_error = failure
+            break
 
-    all_rows = existing + new_rows
+    all_rows = _latest_rows([*existing, *new_rows])
+    _write_rows(rows_path, all_rows)
+    attempts = _read_rows(attempts_path)
     summary = {
         **_aggregate(all_rows),
-        "completed_question_ids": len({str(row["question_id"]) for row in all_rows}),
+        "status": "incomplete" if any(row.get("error") for row in all_rows) else "complete",
+        "completed_question_ids": sum(not bool(row.get("error")) for row in all_rows),
+        "unprocessed_questions": len(selected) - len(all_rows),
         "errors": sum(bool(row.get("error")) for row in all_rows),
         "usage_ledger": _aggregate_usage_ledger(all_rows),
+        "attempt_usage_ledger": _aggregate_usage_ledger([
+            {"provider": row.get("provider"), "usage_delta": row.get("live_usage_delta")}
+            for row in attempts
+        ]),
+        "usage_scope": "usage_ledger describes final per-question workloads including reused build costs; attempt_usage_ledger records known live generative usage, not a complete API bill",
         "config": config,
     }
     (output_dir / "summary.json").write_text(
         json.dumps(summary, indent=2, ensure_ascii=False), encoding="utf-8"
     )
     print(json.dumps(summary["overall"], indent=2))
+    if fatal_error is not None:
+        raise fatal_error
     return 0
 
 

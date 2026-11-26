@@ -1,0 +1,82 @@
+"""Answer and judge prompts from the historical controlled 79.35 pipeline."""
+
+from __future__ import annotations
+
+import re
+from typing import Any
+
+
+QA_PROMPT_7935 = (
+    "You are an intelligent dialog bot. You will be shown History "
+    "Dialogs. Please read, memorize, and understand the given Dialogs, "
+    "then generate one concise, coherent and helpful response for the "
+    "Question.\n\n"
+    "History Dialogs: {context}\n\n"
+    "Question Date: {qdate}\n\n"
+    "Question: {question}"
+)
+
+
+JUDGE_PROMPT_7935 = (
+    "I will give you a question, a reference answer, and a response from a model. "
+    "Please answer [[yes]] if the response contains the reference answer. Otherwise, "
+    "answer [[no]]. If the response is equivalent to the correct answer or contains "
+    "all the intermediate steps to get the reference answer, you should also answer "
+    "[[yes]]. If the response only contains a subset of the information required by "
+    "the answer, answer [[no]].\n\n"
+    "Question: {question}\n"
+    "Reference answer: {reference}\n"
+    "Response: {predicted}"
+)
+
+
+def answer_one(
+    client: Any,
+    retrieved: str,
+    question: str,
+    question_date: str,
+) -> str:
+    """Match the historical system-message plus repeated user-question call."""
+
+    system_prompt = QA_PROMPT_7935.format(
+        context=retrieved,
+        qdate=question_date,
+        question=question,
+    )
+    return client.chat(
+        question,
+        model=client.BACKBONE_MODEL,
+        system=system_prompt,
+        temperature=0.0,
+        max_tokens=500,
+        thinking_budget=0,
+        tag="read",
+        use_cache=False,
+    )
+
+
+def judge_one(client: Any, question: str, reference: str, predicted: str) -> int:
+    prompt = JUDGE_PROMPT_7935.format(
+        question=question,
+        reference=reference,
+        predicted=predicted,
+    )
+    output = client.chat(
+        prompt,
+        model=client.JUDGE_MODEL,
+        temperature=0.0,
+        max_tokens=200,
+        thinking_budget=0,
+        tag="judge",
+        use_cache=False,
+    )
+    lowered = output.strip().lower()
+    if "[[yes]]" in lowered:
+        return 1
+    if "[[no]]" in lowered:
+        return 0
+    match = re.search(r"\b(yes|no)\b", lowered)
+    return int(bool(match and match.group(1) == "yes"))
+
+
+__all__ = ["JUDGE_PROMPT_7935", "QA_PROMPT_7935", "answer_one", "judge_one"]

@@ -1,0 +1,131 @@
+ARCHIVED SOURCE EXCERPTS: provenance evidence, not a standalone runnable module.
+Source: memeye_cost_research_20260713/repeat_reported_memeye.py
+
+--- Original lines 1-8 ---
+"""Repeat the currently reported MemEye protocol with frozen memory artifacts.
+
+The reported result uses the joint-writer tree for Social Chat and the retained
+V9 trees for the other seven tasks.  This script keeps those trees and all
+retrieval/answering settings fixed, while refreshing every Open and MCQ answer
+with isolated caches.  GPT-5.2 judging is intentionally run by the separate
+``multimodal/rejudge_memeye_results.py`` script.
+"""
+
+--- Original lines 32-63 ---
+SOCIAL = "Social_Chat_Memory_Test"
+WORK_MODEL = "gemini-2.5-flash-lite"
+MCQ_TOP_K = 100
+
+
+def tree_path(task: str) -> Path:
+    if task == SOCIAL:
+        return JOINT_TREE_DIR / f"{task}.pkl"
+    return next(cp.OLD_TREE_DIR.glob(f"{task}_r*_bi10_br10.pkl"))
+
+
+def load_mixed_tree(task: str):
+    with tree_path(task).open("rb") as handle:
+        return pickle.load(handle)
+
+
+def run_open(output_dir: Path) -> Path:
+    """Run all 371 open-answer items with per-question resumable caches."""
+    result_path = output_dir / "memeye_open_gemini.json"
+    open_eval.CACHE_DIR = output_dir / "open_gemini_cache"
+    open_eval.RESULT_PATH = result_path
+    open_eval.load_tree = load_mixed_tree
+    open_eval.main()
+    payload = json.loads(result_path.read_text(encoding="utf-8"))
+    payload["variant"] = "reported_mixed_tree_full_independent_repeat"
+    payload["tree_policy"] = {
+        task: str(tree_path(task))
+        for task in open_eval.ROUTE
+    }
+    payload["repeat_scope"] = (
+        "Frozen memory trees and retrieval settings; all answers and judges refreshed."
+    )
+
+--- Original lines 67-149 ---
+    )
+    return result_path
+
+
+def run_mcq(output_dir: Path, workers: int) -> Path:
+    """Run all 371 MCQ items, each over its four predefined rotations."""
+    ev.AGG_CACHE = output_dir / "mcq_aggregator_cache"
+    task_dir = output_dir / "mcq_tasks"
+    task_dir.mkdir(parents=True, exist_ok=True)
+    all_rows = []
+    reports = {}
+
+    files = [
+        path
+        for path in sorted((cp.DATA_ROOT / "data" / "dialog").glob("*.json"))
+        if not path.name.endswith("_Open.json") and not path.name.startswith("concat_")
+    ]
+    for dialog_path in files:
+        task, _, data = ev.load_task(cp.DATA_ROOT, dialog_path.name)
+        qas = data.get("human-annotated QAs", [])
+        cache_path = task_dir / f"{task}.json"
+        rows = None
+        if cache_path.exists():
+            cached = json.loads(cache_path.read_text(encoding="utf-8"))
+            candidate = cached.get("rows", [])
+            if len(candidate) == len(qas):
+                rows = candidate
+                print(f"  [{task} MCQ] resume {len(rows)}/{len(qas)}", flush=True)
+
+        tree_file = tree_path(task)
+        if rows is None:
+            tree = load_mixed_tree(task)
+            rows = ev.eval_task(
+                task,
+                tree,
+                qas,
+                model=WORK_MODEL,
+                judge_model="gemini-3-flash-preview",
+                mode="sota",
+                judge=False,
+                workers=workers,
+                top_k=MCQ_TOP_K,
+                is_mcq=True,
+                use_evidence_aggregator=True,
+                aggregator_model=WORK_MODEL,
+            )
+            task_payload = {
+                "task": task,
+                "tree": str(tree_file),
+                "metrics": ev.summarize(rows, is_mcq=True),
+                "rows": rows,
+            }
+            cache_path.write_text(
+                json.dumps(task_payload, ensure_ascii=False, indent=2),
+                encoding="utf-8",
+            )
+
+        reports[task] = {
+            "tree": str(tree_file),
+            "qas": len(qas),
+        }
+        all_rows.extend(rows)
+
+    payload = {
+        "variant": "reported_mixed_tree_full_independent_repeat",
+        "data_root": str(cp.DATA_ROOT),
+        "work_model": WORK_MODEL,
+        "top_k": MCQ_TOP_K,
+        "evidence_aggregator_version": ev.EVIDENCE_AGGREGATOR_VERSION,
+        "reports": reports,
+        "metrics": ev.summarize(all_rows, is_mcq=True),
+        "rows": all_rows,
+    }
+    result_path = output_dir / "memeye_mcq.json"
+    result_path.write_text(
+        json.dumps(payload, ensure_ascii=False, indent=2),
+        encoding="utf-8",
+    )
+    overall = payload["metrics"]["overall"]
+    print(f"METRIC mcq_n={overall['n']}", flush=True)
+    print(f"METRIC mcq_em={overall['em']:.4f}", flush=True)
+    print(f"Wrote {result_path}", flush=True)
+    return result_path

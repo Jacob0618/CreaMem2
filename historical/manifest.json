@@ -1,0 +1,28 @@
+{
+  "snapshot_date": "2026-11-26",
+  "status": "provenance_only_not_standalone_runners",
+  "base_release_commit": "8e0885bf8027f4b799d3ebb0bcb3fd81fe6f69a3",
+  "sources": [
+    {
+      "source_relative_path": "mgtm_eval/mgtm_system.py",
+      "original_source_sha256": "feca523b58fdb41b18a01404d7c06c91aac044257c15def2cd6474bf8b47f237",
+      "normalized_snapshot_sha256": "feca523b58fdb41b18a01404d7c06c91aac044257c15def2cd6474bf8b47f237",
+      "snapshot": "source_snapshots/mgtm_eval/mgtm_system.py.txt",
+      "transformation": "Plain-text source snapshot; line endings may be normalized. No data, credentials, or results included."
+    },
+    {
+      "source_relative_path": "mgtm_eval/mgtm_7935_system.py",
+      "original_source_sha256": "172fcfffa84b084a3aaa112a1fb2a9a929a8dc5528c8af505f336e71fcb64f25",
+      "normalized_snapshot_sha256": "172fcfffa84b084a3aaa112a1fb2a9a929a8dc5528c8af505f336e71fcb64f25",
+      "snapshot": "source_snapshots/mgtm_eval/mgtm_7935_system.py.txt",
+      "transformation": "Plain-text source snapshot; line endings may be normalized. No data, credentials, or results included."
+    },
+    {
+      "source_relative_path": "mgtm_eval/protocol_7935.py",
+      "original_source_sha256": "2cff73fd61e76dea89f1b13f93da9a13afef207028ad1b335eecce4f13830b98",
+      "normalized_snapshot_sha256": "2cff73fd61e76dea89f1b13f93da9a13afef207028ad1b335eecce4f13830b98",
+      "snapshot": "source_snapshots/mgtm_eval/protocol_7935.py.txt",
+      "transformation": "Plain-text source snapshot; line endings may be normalized. No data, credentials, or results included."
+    }
+  ]
+}

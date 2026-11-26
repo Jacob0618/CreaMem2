@@ -24,17 +24,20 @@ RERANK_CAP = 120          # cosine pre-rank cap fed to the reranker
 INSTRUCT = ("Given a question about a conversation, retrieve dialogue facts that "
             "answer it, attending to dates and time.")
 
-_bm25 = None; _bm25_size = -1
+_bm25 = None; _bm25_size = -1; _bm25_signature = None
 
 
 def _ensure_bm25():
-    global _bm25, _bm25_size
-    if _bm25_size == len(base.FACTS) and _bm25 is not None:
+    global _bm25, _bm25_size, _bm25_signature
+    # Count alone is unsafe when switching conversations or ablation stores.
+    signature = tuple((f["id"], f["text"]) for f in base.FACTS)
+    if _bm25_signature == signature and _bm25 is not None:
         return _bm25
     bm = BM25Index()
     for f in base.FACTS:
         bm.add(f["id"], f["text"])
     _bm25, _bm25_size = bm, len(base.FACTS)
+    _bm25_signature = signature
     return _bm25
 
 

@@ -1,5 +1,6 @@
 """
-Four ablation configurations of CreaMem v4b, sharing one ingest pass per conv.
+Legacy MMR/entity ablations, not the final paper's leave-one-component-out rows.
+Use benchmarks/locomo for explicitly named current channel controls.
 
 Configs (selected via CLI arg):
   full       : tree + MMR + entity   (v4b)
@@ -77,7 +78,11 @@ def mmr_select(items, query_emb, n_select, lam=MMR_LAMBDA):
 def _assemble_tree_fragments(diverse_facts, top_summaries, seen_sum_ids):
     """Bundle facts with their parent summaries (co-retrieval)."""
     summaries_to_show = []
-    for sid in seen_sum_ids:
+    # Preserve first appearance among retained facts, never set iteration order.
+    parent_order = list(dict.fromkeys(f.get("parent_summary_id") for f in diverse_facts))
+    parent_order += [s["id"] for s in top_summaries if s["id"] not in parent_order]
+    for sid in parent_order:
+        if sid not in seen_sum_ids: continue
         if sid is None: continue
         children = [f for f in diverse_facts if f.get("parent_summary_id") == sid]
         if children or any(s["id"] == sid for s in top_summaries):

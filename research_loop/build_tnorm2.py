@@ -1,5 +1,7 @@
 """
-iter5 — Deterministic Temporal-Grounding Layer (tnorm2).
+LEGACY re-embedding temporal variant (tnorm2), retained for explicit comparison.
+This is NOT the final raw-vector-preserving tnorm2b protocol. Use
+build_tnorm2b.py or benchmarks/locomo/run.py for that protocol.
 
 Post-process the BASELINE caches: for each fact that has BOTH a "(said on YYYY-MM-DD...)"
 anchor AND a relative time phrase, RULE-RESOLVE the phrase to an absolute date (no LLM) and

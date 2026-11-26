@@ -1,0 +1,119 @@
+ARCHIVED SOURCE EXCERPTS: provenance evidence, not a standalone runnable module.
+Source: memeye_cost_research_20260713/src/ss_query.py
+
+--- Original lines 27-36 ---
+SUMMARY_N, DENSE_N, BM25_N = 10, 20, 20
+RERANK_BATCH = qwen_rerank.MAX_DOCS
+INSTRUCT_SS = (
+    "Given a question about long-term multimodal memory, rank facts by direct answer "
+    "support, not broad topical similarity. Prefer facts that contain the asked entity "
+    "plus the requested attribute, value, count, relation, date, state, or option text. "
+    "For visual questions, keep image anchors, OCR, background colors, spatial relations, "
+    "game/card states, dashboard metrics, and route landmarks only when they directly "
+    "help answer the question."
+)
+
+--- Original lines 50-153 ---
+ANSWER:"""
+
+
+def load_tree(limit):
+    return pickle.load(open(TREE_DIR / f"ss_{limit}.pkl", "rb"))
+
+
+def _assemble(facts_list, summaries):
+    by_sum, order, orphan = {}, [], []
+    for f in facts_list:
+        psid = f["parent_summary_id"]
+        if psid is not None and 0 <= psid < len(summaries):
+            if psid not in by_sum:
+                by_sum[psid] = []
+                order.append(psid)
+            by_sum[psid].append(f["text"])
+        else:
+            orphan.append(f["text"])
+    out = []
+    for sid in order:
+        s = summaries[sid]
+        out.append(f"[Summary {s.get('t_start','')}..{s.get('t_end','')} | {','.join(s.get('apps',[]))}] {s['text']}")
+        for t in by_sum[sid]:
+            out.append(f"  - {t}")
+    for t in orphan:
+        out.append(f"- {t}")
+    return "\n".join(out)
+
+
+def retrieve(tree, question, top_k=TOP_K, return_ids=False):
+    qv = embed_one(question)
+    facts, summaries = tree["FACTS"], tree["SUMMARIES"]
+    top = sorted(facts, key=lambda f: cosine(qv, f["emb"]), reverse=True)[:top_k]
+    ctx = _assemble(top, summaries)
+    return (ctx, [f["id"] for f in top]) if return_ids else ctx
+
+
+_BM25 = None
+_BM25_KEY = None
+
+
+def _get_bm25(tree):
+    global _BM25, _BM25_KEY
+    facts = tree["FACTS"]
+    first = facts[0].get("text", "") if facts else ""
+    last = facts[-1].get("text", "") if facts else ""
+    key = (id(tree), len(facts), len(tree["SUMMARIES"]), first, last)
+    if _BM25 is not None and _BM25_KEY == key:
+        return _BM25
+    bm = BM25Index()
+    for f in facts:
+        bm.add(f["id"], f["text"])
+    _BM25, _BM25_KEY = bm, key
+    return _BM25
+
+
+def _topn(items, qv, n):
+    return sorted(items, key=lambda x: cosine(qv, x["emb"]), reverse=True)[:n]
+
+
+def _children_by_summary(facts):
+    grouped = {}
+    for f in facts:
+        grouped.setdefault(f.get("parent_summary_id"), []).append(f)
+    return grouped
+
+
+def _rerank_candidates(question, cands, instruct):
+    docs = [f["text"] for f in cands]
+    if len(docs) <= RERANK_BATCH:
+        return qwen_rerank.rerank(question, docs, instruct=instruct)
+    scores = []
+    for i in range(0, len(docs), RERANK_BATCH):
+        scores.extend(qwen_rerank.rerank(question, docs[i:i + RERANK_BATCH], instruct=instruct))
+    return scores
+
+
+def retrieve_sota(tree, question, top_k=TOP_K, return_ids=False, instruct=None):
+    qv = embed_one(question)
+    facts, summaries = tree["FACTS"], tree["SUMMARIES"]
+    by_id = {f["id"]: f for f in facts}
+    pool = {}
+
+    top_summaries = _topn(summaries, qv, SUMMARY_N)
+    children = _children_by_summary(facts)
+    for s in top_summaries:
+        for f in children.get(s["id"], []):
+            pool[f["id"]] = f
+
+    for f in _topn(facts, qv, DENSE_N):
+        pool[f["id"]] = f
+
+    for fid, _ in _get_bm25(tree).search(question, top_n=BM25_N):
+        if fid in by_id:
+            pool[fid] = by_id[fid]
+
+    cands = list(pool.values())
+    if not cands:
+        return ("", []) if return_ids else ""
+    scores = _rerank_candidates(question, cands, instruct or INSTRUCT_SS)
+    survivors = [f for f, _ in sorted(zip(cands, scores), key=lambda x: x[1], reverse=True)[:top_k]]
+    ctx = _assemble(survivors, summaries)
+    return (ctx, [f["id"] for f in survivors]) if return_ids else ctx

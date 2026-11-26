@@ -1,0 +1,73 @@
+ARCHIVED SOURCE EXCERPTS: provenance evidence, not a standalone runnable module.
+Source: memeye_cost_research_20260713/src/run_memeye_aggregator_sweep.py
+
+--- Original lines 75-99 ---
+FOCUSED_ANSWER_PROMPT = """You are a compact evidence planner for MemEye QA.
+
+Your output will be shown to a final answer model. Prefer precision over coverage.
+
+Instructions:
+- Use only retrieved memory.
+- Identify the exact requested entity, attribute, time/order scope, and answer type.
+- Select only evidence that directly supports the answer. Ignore broad topical facts.
+- If the answer is a number, compute it from an explicit included list.
+- If the answer is first/last/before/after/nth, build a short timeline and choose from it.
+- If the answer compares objects/characters/screens, write the decisive differences.
+- Put the best directly supported answer in candidate_answer.
+- Do not say evidence is missing if candidate_answer is directly supported.
+- JSON only. Keep arrays short; max 12 bullet strings total.
+
+Schema:
+{"question_type":"","target":{"entity":"","attribute":"","time_or_order_scope":"","constraints":[]},"direct_evidence":[],"count_table":[],"timeline":[],"comparison_table":[],"answer_constraints":[],"candidate_answer":"","missing_information":[],"should_answer":true}
+
+QUESTION:
+{question}
+
+RETRIEVED MEMORY:
+{context}"""
+
+
+
+--- Original lines 305-348 ---
+def list_section(title, values, limit=28):
+    if not values:
+        return ""
+    if isinstance(values, dict):
+        values = [f"{k}: {v}" for k, v in values.items()]
+    elif isinstance(values, str):
+        values = [values]
+    out = [title]
+    for item in list(values)[:limit]:
+        text = item if isinstance(item, str) else json.dumps(item, ensure_ascii=False, sort_keys=True)
+        out.append(f"- {text}")
+    return "\n".join(out)
+
+
+def render_aggregation(agg, raw_context, mode):
+    if agg.get("_failed"):
+        return raw_context
+    blocks = []
+    candidate = str(agg.get("candidate_answer") or "").strip()
+    if candidate:
+        blocks.append(f"CANDIDATE ANSWER: {candidate}")
+    target = agg.get("target") or {}
+    if target:
+        blocks.append("TARGET: " + json.dumps(target, ensure_ascii=False, sort_keys=True))
+    for title, key in [
+        ("DIRECT EVIDENCE:", "direct_evidence"),
+        ("COUNT TABLE:", "count_table"),
+        ("TIMELINE:", "timeline"),
+        ("COMPARISON TABLE:", "comparison_table"),
+        ("ANSWER CONSTRAINTS:", "answer_constraints"),
+    ]:
+        block = list_section(title, agg.get(key) or [])
+        if block:
+            blocks.append(block)
+    compact = "\n".join(blocks).strip()
+    if not compact:
+        return raw_context
+    if mode == "candidate_first" and candidate:
+        return "AGGREGATED EVIDENCE:\n" + compact
+    if mode == "raw_if_no_candidate" and not candidate:
+        return "AGGREGATED EVIDENCE:\n" + compact + "\n\nRAW RETRIEVED MEMORY:\n" + raw_context
+    return "AGGREGATED EVIDENCE:\n" + compact

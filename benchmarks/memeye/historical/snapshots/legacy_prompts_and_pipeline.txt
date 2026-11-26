@@ -1,0 +1,550 @@
+ARCHIVED SOURCE EXCERPTS: provenance evidence, not a standalone runnable module.
+Source: memeye_cost_research_20260713/src/eval_memeye.py
+
+--- Original lines 76-322 ---
+IMAGE_READ_PROMPT = """You are reading one image for a long-term multimodal memory system.
+Generate a dense, structured caption that preserves visually observable evidence for future memory questions.
+
+Source guidance:
+- MemEye asks captions to include objects, people or characters, identities or distinguishing attributes, colors, shapes, textures, positions, spatial relations, and changes, without inventing non-visible facts.
+- MIRIX's screen-monitor setting processes accumulated screenshots for memory and asks the episodic manager to record as many activity details as possible from screenshots and conversation context.
+
+Caption requirements:
+1. Be specific and exhaustive. Prefer concrete visual evidence over generic scene labels.
+2. When previous image captions or category summaries are provided, use them only as chronological context for continuity, disambiguation, and change detection. Still describe the current image from its own pixels and mark uncertain changes as uncertain. If older summaries describe a different thread, use them to avoid false merging rather than forcing continuity.
+3. Always state the background/backdrop color or scene setting when visible, even if it seems incidental.
+4. Transcribe all visible text, labels, numbers, UI strings, signs, button text, chart values, dates, and brand/product names exactly when legible.
+5. Preserve counts, exact colors, materials, textures, small markings, symbols, logos, icon states, board/card states, map/route landmarks, room layout, and relative positions.
+6. Distinguish specific instances when multiple similar objects or people appear. Mention location, pose, clothing, accessories, facial visibility, eye color, body texture, markings, and other identifiers.
+7. Track state-relevant details: added/removed/replaced objects, before/after appearance, latest visible state, stale-looking information, crossed-out items, and hand-size or inventory changes.
+8. For any card/board/game/table-like state, output a compact state table: active/target item, players or regions, visible items per player/region, color/type counts, action or discard history, direction/order, and deck/pile/status numbers.
+9. For rooms/interiors, output an object graph: major objects, left/center/right positions, above/below/near/touching/overlapping relations, nearest object relations, material, color, labels/options, and occlusions.
+10. For dashboards/charts, include a metric table with metric name, exact value, unit, timestamp/range, trend arrow, status color, threshold band, and latest/current value when visible.
+11. For maps/routes, include route facts with start/end, current marker, turn direction, street/landmark names, distance/time values, and ordered landmarks.
+12. Mark uncertainty briefly, and never fabricate unseen text or hidden regions.
+
+Output compact sections:
+- Overview
+- Background/setting
+- Exact text/OCR and numbers
+- Visual inventory and counts
+- Spatial/object relations
+- Structured state table when applicable
+- Change/latest-state clues
+- Uncertain or occluded details
+Do not answer any future question."""
+
+
+CAPTION_CONTEXT_SUMMARY_PROMPT = """Summarize a chronological window of MemEye image captions for future image reading in the same category.
+
+The summary will be shown later together with recent raw captions. Make it compact but preserve durable identity and continuity cues:
+- image order range and file names;
+- recurring or changing entities, characters, objects, brands, screens, routes, cards, rooms, or chat participants;
+- colors, textures, shapes, labels, attachment state, positions, counts, values, action/state changes, and before/after relations;
+- explicit distinctions between similar-looking but different things; do not merge unrelated threads.
+
+Output JSON only: {"caption_summary": "..."}.
+
+CAPTION WINDOW:
+{window}"""
+
+
+SUMMARY_PROMPT = """Write one concise summary for a chronological MemEye batch.
+
+Rules:
+- Mention the date/session span and the main entities, images, and state changes.
+- Keep details useful for routing retrieval, but do not replace the fact list.
+- Output JSON only: {"batch_summary": "..."}.
+
+BATCH:
+{batch}"""
+
+
+MEM0_VISUAL_CUSTOM_INSTRUCTIONS = """This is a visual-memory ingestion batch rendered as chronological dialogue rounds plus image captions.
+
+Adapt the official Mem0 ADD-only extraction rules to this setting:
+- The official Mem0 prompt is person/conversation oriented. Override that bias here: do not organize memories by speaker or infer personal preferences unless the dialogue explicitly states them. The memory product we need is an MGTM summary->facts tree over visual evidence.
+- The "attributed_to" field is only a schema placeholder. Always set it to "user"; put the real source identity, image path, date, session, and round inside the text of every memory.
+- A memory is useful only if it can answer a future question without re-reading the caption. Do not write placeholder facts like "Player 0's hand is visible", "a dashboard is shown", or "a brass object was present" when the caption contains the actual cards, rows, closest object, values, labels, or positions.
+- Treat each rendered round as new messages with durable visual evidence. The batch explicitly marks "Image order N/M"; that order is chronological and must be preserved in facts about first/last, before/after, earlier/later, nth action, and cumulative state.
+- Extract from both dialogue text and image captions. A caption is source evidence, not a meta description to ignore.
+- Preserve anchors. Start each memory with the most specific visible anchor available, such as [2024-01-05 | BRAND_S1 | BRAND_S1:R1 | Brand_Memory_Test/CocaCola_1.png].
+- Evidence priority for visual attributes: image captions are direct visual evidence; user/assistant dialogue may contain interpretations, guesses, questions, bucket labels, or corrections. Do not turn a user question or guess into a visual fact if the caption does not support it. If dialogue conflicts with the caption, keep the captioned visual attribute as the image fact and store the dialogue only as a separate claim/question.
+- For every image-bearing round, extract all visually queryable facts: exact visible text, colors, background colors, counts, spatial relations, products, brand names, object identities, instance-specific traits, UI/chart/map/game/card states, image-order index, and changes over time.
+- For every image-bearing round, write answerable per-image facts. At minimum preserve the primary subject, background/setting, visible text/OCR, countable objects, colors/materials/textures, spatial relations, and any state values that appear in the caption.
+- For text-only rounds, extract claims, corrections, uncertainty, comparisons, and update requests that affect later memory.
+- Do not collapse similar images into one vague fact. If two objects, ads, rooms, routes, screenshots, or people differ in color, text, position, count, or state, make the distinction explicit.
+- For evolving-state evidence, keep both the earlier/stale state and the later/current valid state with anchors.
+- Convert structured caption sections into searchable factlets. Do not leave background color, object counts, hand/inventory contents, spatial overlap, texture, OCR, or numeric values only inside the batch summary.
+- Preserve incidental attributes even when they are not central to the dialogue, including plain background colors, decorative colors, UI status colors, pattern/texture, and small markings.
+- Always convert the caption's Background/setting line into an explicit anchored fact for that image.
+- Do not output unanchored fragments such as "Bottle: clear plastic"; write complete, retrievable sentences that repeat the entity and image anchor.
+- Write calculation-ready facts when the batch contains repeated comparable images: per-image attribute facts plus small aggregate facts such as counts by visible category, color, state, object type, or current/latest status within the batch.
+- For game/card/board states, do not compress away individual screenshots. For every image-bearing round, write:
+  (a) one anchored full state snapshot with target card, deck size, direction, visible played-card sequence, and each visible player's hand/hand-size;
+  (b) one anchored hand-count fact per visible player, including exact color counts and black/wild counts;
+  (c) one action-order fact when dialogue or played-card history exposes a player's nth play action;
+  (d) one aggregate fact per batch for questions like "by the 4th play action" or "at the moment of the 3rd play action".
+  If the caption says a player holds "Wild Draw 4" or "BLACK Wild", write an explicit "Player N holds 1 black/wild card" fact.
+- For dashboards/charts, write one fact per visible metric with exact value, unit, trend/status color, timestamp/range, threshold band, and whether it is current/latest. Keep the metric name in every such fact. Also write layout facts: how many KPI cards are across the top row, which card is on a second row, which section/card is below/above/left/right of another, and whether the screen is an overview, summary, updated-note dashboard, provisional trend, card view, or comparison card.
+- For maps/routes/outdoor navigation, write facts for current location marker, start/end, route direction, turn sequence, ordered landmarks, visible street/place names, distance/time values, and destination status. Also write transition facts connecting consecutive checkpoints in the same session, e.g. "after the zebra-crossing view with red cranes and a green fence, the route changes to a curving road beside glass towers with blue pavement markings."
+- For multi-scene case archives, write one fact per scene/image that links the scene identity to the observed entities, background/setting, counts, and distinguishing attributes; also write comparison facts only when a comparison is explicit in the batch. Preserve attachment state and identity cues: "silver star-shaped zipper charm attached to black backpack" must remain a distinct fact from "umbrella", "paperclip", or "cue tag". For change/absence questions, write "visible in earlier image", "not visible in later image", and "present elsewhere nearby" as separate anchored facts when supported.
+- For interiors and object layouts, preserve adjacency, nearest/closest, left/right, above/below, between, and overlap facts separately from general room descriptions. If the caption mentions labels A/B/C or "slightly closer to X", write the explicit answerable relation as a fact.
+- For cartoon/character memory, bind each recurring character to visual identity facts: skin/body texture, eye color, eyelashes, underbelly color, body shape, expression, accessories, companions, and scene setting. If comparing characters, write both per-image identity facts and an explicit comparison fact such as "the egg-holding green character and the rocks-by-water green character both have smooth skin".
+- For social/chat screenshots, prioritize message content, speaker identity, relationship/event claims, timestamps, profile names, and changed social state. Avoid flooding the memory with generic UI boilerplate unless it answers a visible detail.
+- High recall is preferred. For a 10-image batch with meaningful content, produce many memories rather than a small summary-like list.
+- Minimum density guide: for every image-bearing round, write at least 4 anchored facts when the caption has meaningful content; for game/dashboard/route/interior/multi-scene images, write 6-12 anchored facts if the caption contains enough structure.
+- Output must stay in the official Mem0 JSON shape: {"memory": [{"id": "0", "text": "...", "attributed_to": "user"}, ...]}."""
+
+
+MEM0_VISUAL_SYSTEM_OVERRIDE = """MGTM VISUAL EXTRACTION OVERRIDE
+
+This benchmark is not ordinary personal-chat memory. The input is a chronological visual-memory stream, and every line beginning with "Image ...:" is primary evidence. Extract durable facts from image captions, dataset hints, user text, and assistant text. Do not apply the default Mem0 bias toward only personal preferences, speaker profiles, or conversation chitchat.
+
+The input also marks "Image order N/M" for each batch. Treat that order as chronological ground truth. Write explicit order facts for first/last/before/after questions, and use the order when extracting game actions, route transitions, dashboard updates, and evolving object states.
+
+Output contract:
+- Return only JSON in the official Mem0 shape: {"memory": [{"id": "0", "text": "...", "attributed_to": "user"}, ...]}.
+- Always set attributed_to to "user". Put the real date, session, round, task, and image/file anchor inside the memory text.
+- Each memory text must be a complete answerable sentence. It must repeat the entity plus the exact attribute, value, count, position, relation, state, or change.
+- When an image has an order label, include that order label or an equivalent chronological phrase in memories where sequence matters.
+- Never store a generic placeholder when the caption contains the answerable detail. Forbidden lossy facts include: "the hand is visible", "a dashboard is shown", "an object is present", "a character appears", "the room contains furniture", or "a route is displayed".
+
+For every image-bearing round, run this checklist before finalizing:
+1. Anchor fact: write the image file/id, date, session, round, and primary subject.
+2. OCR/value fact: transcribe visible text, labels, numbers, brand/product names, metric values, units, status colors, timestamps, and option labels.
+3. Inventory/count fact: list exact visible objects/items/cards/people and counts. For card or board states, include each visible player's hand list, hand size, color counts, and black/wild counts.
+4. Spatial/layout fact: write left/right, upper/lower, row/column, above/below, between, overlap, attachment, nearest/closest, and label A/B/C relations when stated or visible.
+5. State/change fact: preserve current/latest versus earlier/stale states, action order, before/after transitions, additions/removals, and absence/presence comparisons.
+6. Comparison fact: when multiple images in the same batch are comparable, add small aggregate facts that directly support "which image/screen/object" questions.
+
+Domain-specific conversion rules:
+- Card/game images: if a caption lists a player's cards, write one fact containing the exact hand list and another containing color counts plus black/wild counts. If a caption or history exposes an nth play action, write a fact for that action and the hand state at that moment.
+- Dashboards/charts: write one fact per visible metric and separate layout facts for top row, second row, lower-left/lower-right cards, overview/trend/card-view status, and which screen has the lowest/highest visible value.
+- Rooms/interiors: write object-graph facts. If an object is between A and B or closer to one option, write that exact relation as its own fact.
+- Multi-scene/object cases: keep attachment state, charm/tag/clip/strap identity, absence in later images, and nearby-but-not-attached distinctions as separate facts.
+- Characters/cartoons: bind each character to body texture, eye color, eyelashes, underbelly color, expression, accessories, companions, background, and recurring identity cues.
+- Maps/routes: write ordered landmarks, current marker, turn direction, route change, road/street names, distance/time values, and transition facts between consecutive checkpoints.
+
+High recall is required. A 10-image batch with meaningful visual content should usually produce dozens of memories, not a small summary."""
+
+
+MEMEYE_OPEN_QA_PROMPT = """You are an AI assistant being evaluated on MemEye, a text-plus-caption memory benchmark setting. Answer questions about a long-horizon conversation using the provided conversation history and image captions only.
+
+Rules: ground every answer in the provided memory text; do not invent facts; do not assume access to raw image pixels; treat memories as the only visual evidence; if a required visual detail is not stated in the dialogue, captions, or memories, say the information is unavailable rather than guessing; be precise and concise; give only the answer. For counting questions, reply with only the number. For yes/no questions, start with "Yes" or "No" and add only essential corrective detail. For descriptive questions, answer in one or two short sentences.
+
+MEMORIES:
+{context}
+
+QUESTION: {question}
+ANSWER:"""
+
+
+MEMEYE_MCQ_QA_PROMPT = """You are an AI assistant being evaluated on MemEye, a text-plus-caption memory benchmark setting. Answer multiple-choice questions about a long-horizon conversation using the provided memory text only.
+
+Rules: ground every answer in the provided memory text; do not invent facts; do not assume access to raw image pixels; if a visual detail is not stated in the dialogue, captions, or memories, choose only if the answer is supported by the provided text, otherwise make the best grounded choice from the evidence; reply with only the option letter, e.g., A, B, C, or D.
+
+MEMORIES:
+{context}
+
+QUESTION: {question}
+
+OPTIONS:
+{options}
+
+ANSWER:"""
+
+
+EVIDENCE_AGGREGATOR_PROMPT = """You are an evidence aggregation module for a long-term multimodal memory QA system.
+
+You will receive one question and retrieved memory facts. Your job is not to answer conversationally. Your job is to transform the retrieved memory into a compact, auditable evidence packet that a final QA model can answer from.
+
+Rules:
+1. Use only the retrieved memory text. Do not invent visual details.
+2. Preserve source anchors, image ids, round ids, chronological order, and fact ids when present.
+3. Separate direct evidence from distractors.
+4. For counting questions, build an explicit count table and mark included/excluded items.
+5. For temporal/order questions, build a timeline from earliest to latest.
+6. For comparison or identity questions, build a comparison table and explicitly note same, different, or uncertain.
+7. For layout questions, preserve left/right, above/below, nearest, between, overlap, attachment, and occlusion relations.
+8. For state/game/dashboard questions, preserve state snapshots, changed values, latest/current values, and action order.
+9. If the retrieved facts do not contain enough evidence, state exactly what is missing.
+10. Do not output hidden reasoning or long prose. Output compact JSON only.
+11. Keep the entire output short. Use at most 16 total bullet strings across all arrays, and each string must be at most 35 words.
+12. Fill candidate_answer with the short answer only when the retrieved evidence directly supports it. For counts, calculate the number from the included items.
+
+Domain routing:
+- Brand/ad questions: track ad order, brand, background, main product, visible text, and first/last chronology.
+- Card/game questions: build an action timeline, played-card table, hand-size table, color counts, and black/wild counts.
+- Cartoon questions: build a character identity registry with body texture, eye color, size, accessories, companions, and scene.
+- Home/interior questions: build an object graph with nearest/between/left/right/overlap relations.
+- Multi-scene archive questions: build an identity comparison table; do not merge similar objects unless evidence says they are the same. Preserve attachment state and nearby-but-not-attached distinctions.
+- Outdoor/navigation questions: build a route timeline with start/end/current marker, landmarks, turns, distance/time, and ordered checkpoints.
+- Health/dashboard questions: build a metric table with name, value, unit, status color, timestamp/range, screen position, and latest/current status.
+- Social/chat questions: build a speaker-message-event table with dates, names, relationships, and changed social state.
+
+Output JSON:
+{
+  "question_type": "count | temporal | attribute | comparison | identity | layout | state | yes_no | other",
+  "target": {
+    "entity": "",
+    "attribute": "",
+    "time_or_order_scope": "",
+    "constraints": []
+  },
+  "direct_evidence": [
+    "[Fact id] short evidence claim"
+  ],
+  "count_table": [
+    "included/excluded item or count equation"
+  ],
+  "timeline": [
+    "ordered event"
+  ],
+  "comparison_table": [
+    "A vs B: same/different/uncertain because ..."
+  ],
+  "answer_constraints": [
+    "must answer with number/name/yes-no/etc."
+  ],
+  "candidate_answer": "short answer if directly supported, otherwise empty string",
+  "missing_information": [
+    "only include truly missing required evidence"
+  ],
+  "should_answer": true
+}
+
+QUESTION:
+{question}
+
+RETRIEVED MEMORY:
+{context}"""
+
+
+MEMEYE_JUDGE_PROMPT = """You are an impartial judge evaluating the memory capabilities of an AI assistant on a question-answering task. Compare the Assistant's Answer against the Ground Truth and assign one score from {{0,0.25,0.5,0.75,1}}.
+
+Important principles. Use semantic equivalence over surface form. Numeric and counting questions are binary: the exact number receives 1, and a wrong number receives 0. For negation-plus-correction questions, the answer must include both the correct polarity and the corrected fact. Identity questions are correct if the same unique person, object, or event is identified, even if the wording differs. Judge whether the answer gives the requested attribute or type of information. Wrong entities should not receive high scores just because they are on topic. Multi-item questions require matching the required set. Chronology and ordering questions require the correct ordered item. Do not over-reward fluent explanations. Opposite relations or orderings are normally scored 0.
+
+Scoring rubric. Score 0 for contradictions, wrong yes/no polarity, wrong numbers, wrong answer type, wrong relation or order, hallucination, or no relevant information. Score 0.25 for answers that touch the topic but miss the core entity or value, contain major wrong associations, are excessively vague, or get most of a required set wrong. Score 0.5 for answers that capture the main entity or concept but miss important qualifiers, or for multi-item answers that get a substantial part of the set right. Score 0.75 for largely accurate answers with only minor missing detail or unnecessary filler. Score 1 for accurate, precise answers that contain all core information without hallucinations; exact wording is not required.
+
+Input fields. Question: {question}. Ground Truth: {ground_truth}. Assistant Answer: {model_output}.
+
+Output format. Return only a JSON object with fields "score" and "reasoning". The score must be one of 0, 0.25, 0.5, 0.75, or 1; the reasoning should be short."""
+
+
+MEMEYE_OPEN_RETRIEVAL_INSTRUCT = (
+    "Given a question about long-term multimodal memory, rank facts by direct answer "
+    "support, not broad topical similarity. Prefer facts that contain the asked entity "
+    "plus the requested attribute, value, count, relation, date, state, or option text. "
+    "For visual questions, keep image anchors, OCR, background colors, spatial relations, "
+    "game/card states, dashboard metrics, and route landmarks only when they directly "
+    "help answer the question."
+)
+
+
+MEMEYE_MCQ_RETRIEVAL_INSTRUCT = (
+    "Given a question about long-term multimodal memory, retrieve the memory facts "
+    "that answer it. Attend to image anchors, dates, entities, visible text/OCR, "
+    "background colors, counts, spatial relations, game/card states, dashboard values, "
+    "route landmarks, and dialogue corrections or uncertainty."
+)
+
+
+--- Original lines 367-380 ---
+def build_mem0_user_prompt(batch_text, observation_date, current_date):
+    sections = [
+        "## Summary\n",
+        "## Last k Messages\n",
+        "## Recently Extracted Memories\n[]",
+        "## Existing Memories\n[]",
+        f"## New Messages\n{batch_text}",
+        f"## Observation Date\n{observation_date}",
+        f"## Current Date\n{current_date}",
+        f"## Custom Instructions\n{MEM0_VISUAL_CUSTOM_INSTRUCTIONS}",
+        "# Output:",
+    ]
+    return "\n\n".join(sections)
+
+
+--- Original lines 761-820 ---
+def summarize_batch(text, model):
+    prompt = SUMMARY_PROMPT.replace("{batch}", text)
+    out, _ = call_chat(
+        model,
+        [{"role": "user", "content": prompt}],
+        response_format={"type": "json_object"},
+        max_tokens=1200,
+        retries=3,
+    )
+    try:
+        return str(json.loads(out or "{}").get("batch_summary", "")).strip()
+    except Exception:
+        return ""
+
+
+def parse_json_object(text):
+    try:
+        return json.loads(text)
+    except Exception:
+        pass
+    m = re.search(r"\{.*\}", text or "", re.DOTALL)
+    if m:
+        try:
+            return json.loads(m.group(0))
+        except Exception:
+            return {}
+    return {}
+
+
+def ingest_batch(text, model, mem0_prompt_url, observation_date):
+    summary = summarize_batch(text, model)
+    system_prompt = load_mem0_add_prompt(mem0_prompt_url) + "\n\n" + MEM0_VISUAL_SYSTEM_OVERRIDE
+    user_prompt = build_mem0_user_prompt(text, observation_date, date.today().isoformat())
+    out, err = call_chat(
+        model,
+        [
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": user_prompt},
+        ],
+        response_format={"type": "json_object"},
+        max_tokens=16000,
+        retries=3,
+    )
+    data = parse_json_object(out)
+    memories = data.get("memory", [])
+    facts = []
+    if isinstance(memories, list):
+        for item in memories:
+            if isinstance(item, dict):
+                text_value = item.get("text") or item.get("content") or item.get("fact")
+                if text_value:
+                    facts.append(str(text_value).strip())
+            elif str(item).strip():
+                facts.append(str(item).strip())
+    if not facts and isinstance(data.get("atomic_facts"), list):
+        facts = [str(x).strip() for x in data["atomic_facts"] if str(x).strip()]
+    if err and not facts:
+        print(f"  [ingest warn] {err}", flush=True)
+    return summary, facts
+
+
+--- Original lines 1013-1164 ---
+def assemble_context_with_fact_ids(tree, fact_ids):
+    summaries = {s["id"]: s for s in tree["SUMMARIES"]}
+    by_id = {f["id"]: f for f in tree["FACTS"]}
+    by_sum, order, orphan = {}, [], []
+    for fid in fact_ids:
+        f = by_id.get(fid)
+        if not f:
+            continue
+        psid = f.get("parent_summary_id")
+        if psid in summaries:
+            if psid not in by_sum:
+                by_sum[psid] = []
+                order.append(psid)
+            by_sum[psid].append(f)
+        else:
+            orphan.append(f)
+    out = []
+    for sid in order:
+        s = summaries[sid]
+        out.append(
+            f"[Summary {sid} | {s.get('t_start', '')}..{s.get('t_end', '')} | "
+            f"{','.join(s.get('apps', []))}] {s['text']}"
+        )
+        for f in by_sum[sid]:
+            out.append(f"  - [Fact {f['id']}] {f['text']}")
+    for f in orphan:
+        out.append(f"- [Fact {f['id']}] {f['text']}")
+    return "\n".join(out)
+
+
+def evidence_cache_path(model, question, fact_ids):
+    key = json.dumps(
+        {
+            "version": EVIDENCE_AGGREGATOR_VERSION,
+            "model": model,
+            "question": question,
+            "fact_ids": fact_ids,
+        },
+        ensure_ascii=False,
+        sort_keys=True,
+    )
+    h = hashlib.md5(key.encode("utf-8", errors="ignore")).hexdigest()
+    d = AGG_CACHE / safe_name(model)
+    d.mkdir(parents=True, exist_ok=True)
+    return d / f"{h}.json"
+
+
+def aggregate_evidence(tree, question, model, fact_ids):
+    cp = evidence_cache_path(model, question, fact_ids)
+    if cp.exists():
+        try:
+            data = json.loads(cp.read_text(encoding="utf-8"))
+            if (
+                data.get("direct_evidence")
+                or data.get("count_table")
+                or data.get("timeline")
+                or data.get("comparison_table")
+                or data.get("_failed")
+            ):
+                return data
+        except Exception:
+            pass
+
+    fact_context = assemble_context_with_fact_ids(tree, fact_ids)
+    prompt = (
+        EVIDENCE_AGGREGATOR_PROMPT.replace("{question}", question).replace(
+            "{context}", fact_context
+        )
+    )
+    out, err = call_chat(
+        model,
+        [{"role": "user", "content": prompt}],
+        response_format={"type": "json_object"},
+        max_tokens=2000,
+        retries=3,
+    )
+    data = parse_json_object(out)
+    if not data:
+        data = {
+            "question_type": "other",
+            "target": {},
+            "direct_evidence": [],
+            "count_table": [],
+            "timeline": [],
+            "comparison_table": [],
+            "answer_constraints": [],
+            "candidate_answer": "",
+            "missing_information": ["Evidence aggregation failed."],
+            "should_answer": False,
+            "_failed": True,
+            "error": err or (out or "")[:300],
+        }
+    data["_version"] = EVIDENCE_AGGREGATOR_VERSION
+    data["_model"] = model
+    cp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+    return data
+
+
+def _render_list_section(title, values):
+    if not values:
+        return ""
+    lines = [title]
+    for item in values[:16]:
+        if isinstance(item, str):
+            text = item
+        else:
+            text = json.dumps(item, ensure_ascii=False, sort_keys=True)
+        lines.append(f"- {text}")
+    return "\n".join(lines)
+
+
+def render_compact_aggregation_for_qa(aggregation):
+    if aggregation.get("_failed"):
+        return ""
+    sections = [
+        f"QUESTION TYPE: {aggregation.get('question_type', 'other')}",
+    ]
+    target = aggregation.get("target") or {}
+    if target:
+        sections.append("TARGET: " + json.dumps(target, ensure_ascii=False, sort_keys=True))
+    candidate = str(aggregation.get("candidate_answer") or "").strip()
+    if candidate:
+        sections.append(f"CANDIDATE ANSWER: {candidate}")
+    for title, key in [
+        ("DIRECT EVIDENCE:", "direct_evidence"),
+        ("COUNT TABLE:", "count_table"),
+        ("TIMELINE:", "timeline"),
+        ("COMPARISON TABLE:", "comparison_table"),
+        ("ANSWER CONSTRAINTS:", "answer_constraints"),
+    ]:
+        block = _render_list_section(title, aggregation.get(key) or [])
+        if block:
+            sections.append(block)
+    if len(sections) <= 1:
+        return ""
+    return "\n".join(sections)
+
+
+def render_aggregated_context(tree, question, fact_ids, aggregator_model):
+    aggregation = aggregate_evidence(tree, question, aggregator_model, fact_ids)
+    raw_context = assemble_context_with_fact_ids(tree, fact_ids)
+    agg_text = render_compact_aggregation_for_qa(aggregation)
+    if not agg_text:
+        return raw_context, aggregation
+    context = (
+        "PRIORITIZED AGGREGATED EVIDENCE:\n"
+        "This compact evidence is derived only from the retrieved memory facts. "
+        "Use the candidate answer when it is supported by the direct evidence.\n"
+        f"{agg_text}"
+    )
+    return context, aggregation
+
+
+--- Original lines 1166-1211 ---
+def answer_memeye(
+    tree,
+    question,
+    model,
+    mode="sota",
+    top_k=60,
+    is_mcq=False,
+    option_map=None,
+    use_evidence_aggregator=False,
+    aggregator_model=None,
+):
+    retriever = retrieve_sota if mode == "sota" else retrieve
+    retrieval_query = question
+    if option_map:
+        retrieval_query += "\n" + format_options(option_map)
+    if retriever is retrieve_sota:
+        retrieval_instruct = MEMEYE_MCQ_RETRIEVAL_INSTRUCT if is_mcq else MEMEYE_OPEN_RETRIEVAL_INSTRUCT
+        ctx, ids = retriever(
+            tree,
+            retrieval_query,
+            top_k=top_k,
+            return_ids=True,
+            instruct=retrieval_instruct,
+        )
+    else:
+        ctx, ids = retriever(tree, retrieval_query, top_k=top_k, return_ids=True)
+    evidence_aggregation = None
+    if use_evidence_aggregator:
+        ctx, evidence_aggregation = render_aggregated_context(
+            tree,
+            question,
+            ids,
+            aggregator_model or model,
+        )
+    if is_mcq:
+        prompt = MEMEYE_MCQ_QA_PROMPT.format(
+            context=ctx,
+            question=question,
+            options=format_options(option_map or {}),
+        )
+        max_tokens = 20
+    else:
+        prompt = MEMEYE_OPEN_QA_PROMPT.format(context=ctx, question=question)
+        max_tokens = 500
+    out, _ = call_chat(model, [{"role": "user", "content": prompt}], max_tokens=max_tokens, retries=3)
+    return out, ids, evidence_aggregation
+
+--- Original lines 1242-1260 ---
+def judge_memeye(question, gold, pred, judge_model):
+    prompt = MEMEYE_JUDGE_PROMPT.format(
+        question=question,
+        ground_truth=gold,
+        model_output=pred,
+    )
+    out, err = call_chat(
+        judge_model,
+        [{"role": "user", "content": prompt}],
+        response_format={"type": "json_object"},
+        max_tokens=400,
+        retries=3,
+    )
+    raw, coerced, reasoning = parse_judge_response(out)
+    if coerced is None and err:
+        print(f"  [judge warn] {err}", flush=True)
+    return raw, coerced, reasoning

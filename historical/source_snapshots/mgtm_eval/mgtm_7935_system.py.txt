@@ -1,0 +1,242 @@
+"""MGTM memory implementation aligned with the historical 79.35 protocol.
+
+This module intentionally reuses the production-safe, checkpointable store from
+``mgtm_system`` while restoring the historical write and embedding behavior:
+
+* the original 79.35 extraction instructions and 3,072-dimensional Gemini
+  embeddings;
+* the original three retrieval channels and Qwen3 instruction;
+* LoCoMo channel sizes 10/20/20 and LME channel sizes 20/40/40;
+* a LoCoMo candidate cap of 120 and an LME cap of 240, both reranked to 30.
+
+For the new LongMemEval protocol, one tree contains three consecutive sessions.
+The writer is guided to produce 10--70 facts for a complete tree.  The range
+is deliberately soft: smoke gates report the realized distribution, while the
+store never truncates or pads supported facts merely to hit a count target.
+"""
+
+from __future__ import annotations
+
+import importlib.util
+import math
+import sys
+from pathlib import Path
+from typing import Any, Mapping, Optional, Sequence
+
+from mgtm_system import MGTMSystem, temporal_display_text
+
+
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+_COMMON_PATH = PROJECT_ROOT / "experiments" / "common.py"
+_COMMON_SPEC = importlib.util.spec_from_file_location(
+    "_mgtm_historical_7935_common", _COMMON_PATH
+)
+if _COMMON_SPEC is None or _COMMON_SPEC.loader is None:
+    raise ImportError(f"cannot load historical embedding helper: {_COMMON_PATH}")
+_LEGACY_COMMON = importlib.util.module_from_spec(_COMMON_SPEC)
+sys.modules.setdefault(_COMMON_SPEC.name, _LEGACY_COMMON)
+_COMMON_SPEC.loader.exec_module(_LEGACY_COMMON)
+
+
+HISTORICAL_WRITE_PROMPT = """You analyze a batch of {unit_count} dialogue {unit_label} and emit a 2-level memory.
+
+Output STRICT JSON: {{"batch_summary": "<3-4 sentence summary of main events/topics>",
+                     "atomic_facts": ["<fact 1>", "<fact 2>", ...]}}.
+
+CRITICAL - TIME PHRASES:
+You MUST preserve verbatim relative time expressions exactly as spoken in the atomic_facts.
+NEVER normalize them to absolute dates:
+  "last Friday" stays "last Friday"
+  "two weeks ago" stays "two weeks ago"
+  "yesterday" / "today" / "next Tuesday" stays as-is
+  "10 years ago" stays "10 years ago"
+The downstream system needs these phrases for temporal reasoning.
+
+You MAY include the speaker-turn timestamp in parentheses for absolute reference, e.g.:
+  "Melanie went to the pottery workshop last Friday (said on 2023-07-15 evening)"
+
+For the batch_summary: 3-4 sentences capturing the narrative arc and main entities/events. Include the date range of the batch if known.
+
+For atomic_facts: {fact_guidance}, ~10-25 words each, resolved pronouns, preserving verbatim time phrases.
+
+Dialogue batch:
+{batch}"""
+
+
+HISTORICAL_QWEN_INSTRUCTION = (
+    "Given a question about a conversation, retrieve dialogue facts that "
+    "answer it, attending to dates and time."
+)
+
+
+class MGTM7935System(MGTMSystem):
+    """Checkpointable MGTM with the historical controlled retrieval protocol."""
+
+    name = "mgtm_7935"
+
+    def __init__(
+        self,
+        *,
+        unit_kind: str = "session",
+        units_per_tree: int = 3,
+        use_qwen_rerank: bool = True,
+        eval_dir: Optional[str | Path] = None,
+    ) -> None:
+        if unit_kind == "session":
+            top_summaries, dense_facts, bm25_facts = 20, 40, 40
+            candidate_cap = 240
+        else:
+            top_summaries, dense_facts, bm25_facts = 10, 20, 20
+            candidate_cap = 120
+        super().__init__(
+            unit_kind=unit_kind,
+            units_per_tree=units_per_tree,
+            write_prompt=HISTORICAL_WRITE_PROMPT,
+            embedding_dim=3072,
+            # Three LME sessions can legitimately yield close to 70 atomic
+            # facts, which can exceed the historical 3k LoCoMo output budget.
+            max_write_tokens=8192 if unit_kind == "session" else 3000,
+            max_write_attempts=3,
+            write_retry_backoff_s=3.0,
+            use_chat_cache=False,
+            temporal_grounding=True,
+            top_summaries=top_summaries,
+            dense_facts=dense_facts,
+            bm25_facts=bm25_facts,
+            candidate_cap=candidate_cap,
+            cosine_top_k=30,
+            use_qwen_rerank=use_qwen_rerank,
+            rerank_top_k=30,
+            rerank_instruction=HISTORICAL_QWEN_INSTRUCTION,
+            rerank_fail_open=False,
+            eval_dir=eval_dir,
+        )
+
+    def _embed_texts(
+        self,
+        texts: Sequence[str],
+        *,
+        task_type: str = "RETRIEVAL_DOCUMENT",
+        tag: str = "embed",
+    ) -> list[list[float]]:
+        """Use the original 3,072-d embedding path without task-type hints."""
+
+        del tag
+        self._stats["embed_calls"] += 1
+        self._stats["embedded_texts"] += len(texts)
+        if task_type == "RETRIEVAL_QUERY" and len(texts) == 1:
+            vectors = [_LEGACY_COMMON.embed_one(str(texts[0]))]
+        else:
+            vectors = _LEGACY_COMMON.embed_batch([str(text) for text in texts])
+        out: list[list[float]] = []
+        for index, vector in enumerate(vectors):
+            values = [float(value) for value in vector]
+            if len(values) != 3072:
+                raise RuntimeError(
+                    f"historical embedding {index} has {len(values)} dimensions, expected 3072"
+                )
+            if not all(math.isfinite(value) for value in values):
+                raise RuntimeError(f"historical embedding {index} is non-finite")
+            out.append(values)
+        if len(out) != len(texts):
+            raise RuntimeError(
+                f"historical embedding count mismatch: {len(out)} != {len(texts)}"
+            )
+        return out
+
+    def ingest(
+        self,
+        chunk: Any,
+        *,
+        unit_count: Optional[int] = None,
+        metadata: Optional[Mapping[str, Any]] = None,
+    ) -> int:
+        """Write one local tree with protocol-specific fact-count guidance."""
+
+        with self._lock:
+            batch, actual_units, meta = self._render_chunk(chunk, unit_count, metadata)
+            self._stats["ingest_calls"] += 1
+            self._stats["actual_units"] += actual_units
+            if actual_units < self.units_per_tree:
+                self._stats["partial_batches"] += 1
+            elif actual_units > self.units_per_tree:
+                self._stats["overfull_batches"] += 1
+
+            unit_label = self.unit_kind if actual_units == 1 else f"{self.unit_kind}s"
+            if self.unit_kind == "session":
+                fact_guidance = "10-70 atomic statements"
+            else:
+                # At B=20 this is byte-for-byte the historical 10--30 guidance.
+                # Other B values preserve the historical per-turn range.
+                low = max(1, math.ceil(actual_units / 2))
+                high = max(3, math.ceil(actual_units * 1.5))
+                fact_guidance = f"{low}-{high} atomic statements"
+            prompt = self.write_prompt.format(
+                unit_count=actual_units,
+                unit_label=unit_label,
+                fact_guidance=fact_guidance,
+                batch=batch,
+            )
+            if self.unit_kind == "session":
+                lme_policy = (
+                    "For LongMemEval memory, prioritize user-specific experiences, "
+                    "attributes, preferences, plans, decisions, and recommendations "
+                    "that may be asked about later. Compress long general-purpose "
+                    "explanations or enumerated how-to lists into a small number of "
+                    "faithful topic-level facts instead of creating one fact per list item."
+                )
+                prompt = prompt.replace(
+                    "\n\nDialogue batch:", f"\n\n{lme_policy}\n\nDialogue batch:", 1
+                )
+            summary_text, fact_texts = self._call_writer(prompt)
+            try:
+                vectors = self._embed_texts([summary_text, *fact_texts])
+            except Exception:
+                self._stats["embed_failures"] += 1
+                raise
+
+            summary_id = len(self.summaries)
+            fact_start = len(self.facts)
+            new_summary = {
+                "id": summary_id,
+                "text": summary_text,
+                "emb": vectors[0],
+                "metadata": meta,
+                "fact_ids": list(range(fact_start, fact_start + len(fact_texts))),
+            }
+            new_facts: list[dict[str, Any]] = []
+            resolved_count = 0
+            for offset, (fact_text, vector) in enumerate(zip(fact_texts, vectors[1:])):
+                display_text, resolved = temporal_display_text(fact_text)
+                resolved_count += int(resolved)
+                new_facts.append(
+                    {
+                        "id": fact_start + offset,
+                        "parent_summary_id": summary_id,
+                        "text": fact_text,
+                        "display_text": display_text,
+                        "emb": vector,
+                        "temporally_grounded": resolved,
+                    }
+                )
+
+            self.summaries.append(new_summary)
+            self.facts.extend(new_facts)
+            self._stats["write_successes"] += 1
+            self._stats["trees"] += 1
+            self._stats["summaries"] += 1
+            self._stats["facts"] += len(new_facts)
+            self._stats["resolved_facts"] += resolved_count
+            self._index_dirty = True
+            return 1 + len(new_facts)
+
+
+MGTMMemory = MGTM7935System
+
+
+__all__ = [
+    "HISTORICAL_QWEN_INSTRUCTION",
+    "HISTORICAL_WRITE_PROMPT",
+    "MGTM7935System",
+    "MGTMMemory",
+]

@@ -1,0 +1,102 @@
+ARCHIVED SOURCE EXCERPTS: provenance evidence, not a standalone runnable module.
+Source: memeye_cost_research_20260713/build_joint_ingest_tree.py
+
+--- Original lines 32-72 ---
+Return exactly this JSON shape:
+{"batch_summary":"...","memory":[{"id":"0","text":"...","attributed_to":"user"}]}"""
+
+
+def adjusted_prompts():
+    old_shape = '{"memory": [{"id": "0", "text": "...", "attributed_to": "user"}, ...]}'
+    new_shape = '{"batch_summary":"...","memory":[{"id":"0","text":"...","attributed_to":"user"}]}'
+    custom = cp.old_custom_instructions().replace(old_shape, new_shape)
+    override = ev.MEM0_VISUAL_SYSTEM_OVERRIDE.replace(old_shape, new_shape)
+    system = ev.load_mem0_add_prompt() + "\n\n" + override + "\n\n" + SUMMARY_INSTRUCTION
+    return system, custom
+
+
+def load_captions(task):
+    captions = {}
+    for path in sorted((cp.OLD_CAPTION_DIR / task).glob("*.json")):
+        data = json.loads(path.read_text(encoding="utf-8"))
+        if data.get("caption"):
+            captions[data["image"]] = data["caption"]
+    return captions
+
+
+def user_prompt(batch_text, observation_date, custom):
+    sections = [
+        "## Summary\n",
+        "## Last k Messages\n",
+        "## Recently Extracted Memories\n[]",
+        "## Existing Memories\n[]",
+        f"## New Messages\n{batch_text}",
+        f"## Observation Date\n{observation_date}",
+        "## Current Date\n2026-07-05",
+        f"## Custom Instructions\n{custom}",
+        "# Output:",
+    ]
+    return "\n\n".join(sections)
+
+
+def call_joint(task, index, batch_text, observation_date, system, custom):
+    path = RESPONSE_DIR / task / f"batch_{index:03d}.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if path.exists():
+
+--- Original lines 76-130 ---
+    messages = [
+        {"role": "system", "content": system},
+        {"role": "user", "content": user_prompt(batch_text, observation_date, custom)},
+    ]
+    last = None
+    for retry in range(4):
+        try:
+            response = client().chat.completions.create(
+                model=WORK_MODEL,
+                messages=messages,
+                max_tokens=16000,
+                temperature=0,
+                reasoning_effort="none",
+                response_format={"type": "json_object"},
+            )
+            text = (response.choices[0].message.content or "").strip()
+            data = ev.parse_json_object(text)
+            summary = str(data.get("batch_summary") or "").strip()
+            facts = []
+            for item in data.get("memory") or []:
+                value = item.get("text") if isinstance(item, dict) else str(item)
+                if str(value or "").strip():
+                    facts.append(str(value).strip())
+            if summary and facts:
+                usage = response.usage
+                result = {
+                    "task": task,
+                    "batch": index,
+                    "summary": summary,
+                    "facts": facts,
+                    "usage": {
+                        "prompt_tokens": int(getattr(usage, "prompt_tokens", 0) or 0),
+                        "completion_tokens": int(getattr(usage, "completion_tokens", 0) or 0),
+                        "total_tokens": int(getattr(usage, "total_tokens", 0) or 0),
+                    },
+                }
+                path.write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8")
+                return result
+            last = RuntimeError(f"missing joint fields: summary={bool(summary)} facts={len(facts)}")
+        except Exception as exc:
+            last = exc
+        if retry < 3:
+            time.sleep(2 * (retry + 1))
+    raise RuntimeError(f"joint ingest failed for {task} batch {index}: {last}")
+
+
+def build_task(task_file, system, custom):
+    task, _, data = ev.load_task(cp.DATA_ROOT, task_file)
+    tree_path = TREE_DIR / f"{task}.pkl"
+    report_path = TREE_DIR / f"{task}_report.json"
+    if tree_path.exists() and report_path.exists():
+        return json.loads(report_path.read_text(encoding="utf-8"))
+    rounds = ev.collect_rounds(task, data, cp.DATA_ROOT / "data" / "image")
+    captions = load_captions(task)
+    batches = ev.make_batches(rounds, max_images=10, max_rounds=10)

@@ -2,6 +2,7 @@
 
 The script rebuilds visual memory from raw images and dialogues. Historical
 captions, trees, retrieval results, and answers are deliberately not bundled.
+This is the portable reference protocol, not the historical paper-results runner.
 """
 
 from __future__ import annotations
@@ -60,6 +61,7 @@ DASHSCOPE_RERANK_URL = (
 ARTICLES = re.compile(r"\b(a|an|the)\s+(?=\w)")
 TOKEN_RE = re.compile(r"[A-Za-z0-9_]+")
 TOKEN_FIELDS = ("input_tokens", "output_tokens", "total_tokens")
+REFERENCE_PROTOCOL = "memeye-reference-v2"
 USAGE_STAGES = (
     "image_caption",
     "caption_history",
@@ -80,6 +82,21 @@ def stable_hash(*parts: Any) -> str:
 def text_sha256(text: str) -> str:
     """Return the literal SHA-256 digest of a released prompt."""
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def file_sha256(path: Path) -> str:
+    """Fingerprint image bytes so replacing a file cannot reuse stale memory."""
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def memory_source_fingerprint(rounds: list[dict[str, Any]], image_root: Path) -> str:
+    images = sorted({image for row in rounds for image in row["images"]})
+    image_hashes = {image: file_sha256(resolve_image(image_root, image)) for image in images}
+    return stable_hash(rounds, image_hashes)
 
 
 def prompt_hashes() -> dict[str, str]:
@@ -247,7 +264,51 @@ def read_json(path: Path) -> Any:
 
 def write_json(path: Path, data: Any) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+    # Write checkpoints atomically; an interrupted process must not leave a
+    # truncated cache file that is mistaken for a completed prediction.
+    with tempfile.NamedTemporaryFile(
+        mode="w", encoding="utf-8", dir=path.parent, suffix=".tmp", delete=False
+    ) as handle:
+        temporary = Path(handle.name)
+        json.dump(data, handle, ensure_ascii=False, indent=2)
+    try:
+        os.replace(temporary, path)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+def evaluation_checkpoint(
+    args: argparse.Namespace, task: str, fmt: str, qa: dict[str, Any],
+    context: str, fact_ids: list[int], run: int,
+) -> tuple[Path, dict[str, Any]]:
+    """Reuse only predictions with identical inputs, prompts, and model settings."""
+    image_hashes = []
+    for reference in question_image_references(qa):
+        path, record = resolve_question_image(args.data_root, task, reference)
+        image_hashes.append((reference, file_sha256(path) if path else record["status"]))
+    guard = {
+        "protocol": REFERENCE_PROTOCOL,
+        "implementation_sha256": file_sha256(Path(__file__)),
+        "task": task, "format": fmt, "qa": qa, "context": context,
+        "fact_ids": fact_ids, "run": run, "question_images": image_hashes,
+        "work_model": args.work_model, "judge_model": args.judge_model,
+        "work_endpoint": args.gemini_base_url, "judge_endpoint": args.judge_base_url,
+        "skip_judge": args.skip_judge, "prompts": prompt_hashes(),
+        "retrieval": {
+            name: getattr(args, name, None)
+            for name in (
+                "embedding_model", "rerank_model", "summary_top_n", "dense_top_n",
+                "bm25_top_n", "candidate_cap", "top_k",
+            )
+        },
+    }
+    key = stable_hash(guard)
+    path = args.cache_dir / "evaluation" / task / fmt / f"{key}.json"
+    if path.exists() and not getattr(args, "fresh_evaluation", False):
+        cached = read_json(path)
+        if cached.get("fingerprint") == key:
+            return path, cached
+    return path, {"fingerprint": key}
 
 
 def parse_json_object(text: str) -> dict[str, Any]:
@@ -659,13 +720,16 @@ def caption_images(
             context.append("Earlier caption-window summaries:")
             context.extend(f"- images {item['start']}-{item['end']}: {item['text']}" for item in older)
         context.append("Describe the current image for long-term memory.")
-        cache_key = stable_hash(args.work_model, IMAGE_READ_PROMPT, relative_path, recent, older)
+        image_path = resolve_image(image_root, relative_path)
+        cache_key = stable_hash(
+            REFERENCE_PROTOCOL, args.work_model, args.gemini_base_url,
+            IMAGE_READ_PROMPT, file_sha256(image_path), context,
+        )
         cache_path = cache_dir / f"{cache_key}.json"
         if cache_path.exists():
             args.usage_ledger.record_cache("image_caption")
             caption = read_json(cache_path)["caption"]
         else:
-            image_path = resolve_image(image_root, relative_path)
             caption = clients.complete(
                 [
                     {"role": "system", "content": IMAGE_READ_PROMPT},
@@ -692,15 +756,24 @@ def caption_images(
                     for item in window
                 )
             )
-            result = parse_json_object(
-                clients.complete(
-                    [{"role": "user", "content": prompt}],
-                    stage="caption_history",
-                    model=args.work_model,
-                    max_tokens=1400,
-                    json_mode=True,
-                )
+            summary_key = stable_hash(
+                REFERENCE_PROTOCOL, args.work_model, args.gemini_base_url, prompt
             )
+            summary_path = cache_dir / f"history_{summary_key}.json"
+            if summary_path.exists():
+                args.usage_ledger.record_cache("caption_history")
+                result = read_json(summary_path)
+            else:
+                result = parse_json_object(
+                    clients.complete(
+                        [{"role": "user", "content": prompt}],
+                        stage="caption_history",
+                        model=args.work_model,
+                        max_tokens=1400,
+                        json_mode=True,
+                    )
+                )
+                write_json(summary_path, result)
             summaries.append(
                 {
                     "start": window[0]["index"],
@@ -751,7 +824,11 @@ def build_tree(
 ) -> dict[str, Any]:
     tree_path = args.cache_dir / "trees" / f"{task}.json"
     protocol = {
+        "reference_protocol": REFERENCE_PROTOCOL,
+        "implementation_sha256": file_sha256(Path(__file__)),
+        "source_fingerprint": memory_source_fingerprint(rounds, image_root),
         "work_model": args.work_model,
+        "work_endpoint": args.gemini_base_url,
         "embedding_model": args.embedding_model,
         "max_images_per_tree": args.images_per_tree,
         "max_rounds_per_tree": args.rounds_per_tree,
@@ -1018,17 +1095,25 @@ def evaluate_open(
             qa_prompt, qa, task, args.data_root
         )
         for run in range(1, args.runs + 1):
-            answer = clients.complete(
-                [
-                    {
-                        "role": "user",
-                        "content": user_content,
-                    }
-                ],
-                stage="answer",
-                model=args.work_model,
-                max_tokens=500,
+            checkpoint_path, checkpoint = evaluation_checkpoint(
+                args, task, "open", qa, context, fact_ids, run
             )
+            if "row" in checkpoint:
+                args.usage_ledger.record_cache("answer")
+                if not args.skip_judge:
+                    args.usage_ledger.record_cache("judge")
+                rows.append(checkpoint["row"])
+                continue
+            if "answer" in checkpoint:
+                answer = checkpoint["answer"]
+                args.usage_ledger.record_cache("answer")
+            else:
+                answer = clients.complete(
+                    [{"role": "user", "content": user_content}],
+                    stage="answer", model=args.work_model, max_tokens=500,
+                )
+                checkpoint["answer"] = answer
+                write_json(checkpoint_path, checkpoint)
             raw, judge_score, reasoning = (None, None, "")
             if not args.skip_judge:
                 raw, judge_score, reasoning = judge_answer(
@@ -1053,6 +1138,9 @@ def evaluate_open(
                     "judge_reasoning": reasoning,
                 }
             )
+            if args.skip_judge or judge_score is not None:
+                checkpoint["row"] = rows[-1]
+                write_json(checkpoint_path, checkpoint)
     return rows
 
 
@@ -1077,9 +1165,19 @@ def evaluate_mcq(
         context, fact_ids = retrieve(tree, retrieval_query, embedder, reranker, args)
         x, y = question_points(qa)
         for run in range(1, args.runs + 1):
-            rotations: list[dict[str, Any]] = []
+            checkpoint_path, checkpoint = evaluation_checkpoint(
+                args, task, "mcq", qa, context, fact_ids, run
+            )
+            if "row" in checkpoint:
+                for _ in checkpoint["row"]["rotations"]:
+                    args.usage_ledger.record_cache("answer")
+                rows.append(checkpoint["row"])
+                continue
+            rotations: list[dict[str, Any]] = checkpoint.get("rotations", [])
+            for _ in rotations:
+                args.usage_ledger.record_cache("answer")
             question_images: list[dict[str, str]] = []
-            for option_map in qa.get("options", []):
+            for rotation_index, option_map in enumerate(qa.get("options", [])):
                 qa_prompt = MCQ_QA_PROMPT.format(
                     context=context,
                     question=question,
@@ -1088,6 +1186,8 @@ def evaluate_mcq(
                 user_content, question_images = answer_user_content(
                     qa_prompt, qa, task, args.data_root
                 )
+                if rotation_index < len(rotations):
+                    continue
                 answer = clients.complete(
                     [
                         {
@@ -1109,6 +1209,8 @@ def evaluate_mcq(
                         "correct": choice == option_map.get("answer"),
                     }
                 )
+                checkpoint["rotations"] = rotations
+                write_json(checkpoint_path, checkpoint)
             rows.append(
                 {
                     "task": task,
@@ -1124,6 +1226,8 @@ def evaluate_mcq(
                     "rotations": rotations,
                 }
             )
+            checkpoint["row"] = rows[-1]
+            write_json(checkpoint_path, checkpoint)
     return rows
 
 
@@ -1255,6 +1359,10 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--max-rounds", type=int, default=None)
     parser.add_argument("--max-questions", type=int, default=None)
     parser.add_argument("--rebuild-memory", action="store_true")
+    parser.add_argument(
+        "--fresh-evaluation", action="store_true",
+        help="Regenerate answers/judgments instead of resuming identical cached runs.",
+    )
     parser.add_argument("--skip-judge", action="store_true")
     parser.add_argument("--smoke", action="store_true")
     parser.add_argument("--validate-only", action="store_true")
@@ -1332,6 +1440,8 @@ def main() -> None:
         print(f"[{task}] evaluation complete", flush=True)
     payload = {
         "protocol": {
+            "name": REFERENCE_PROTOCOL,
+            "scope": "Portable reference; not the historical paper-results pipeline.",
             "data_root": str(args.data_root),
             "work_model": args.work_model,
             "embedding_model": args.embedding_model,

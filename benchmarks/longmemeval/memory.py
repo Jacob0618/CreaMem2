@@ -8,6 +8,7 @@ import math
 import re
 import time
 from collections import Counter
+from dataclasses import asdict, dataclass
 from datetime import date, timedelta
 from typing import Any, Mapping, Sequence
 
@@ -26,6 +27,38 @@ BM25_FACTS = 40
 CANDIDATE_CAP = 240
 RERANK_TOP_K = 30
 EMBEDDING_DIM = 3072
+
+
+@dataclass(frozen=True)
+class MemoryProtocol:
+    """Explicit experiment settings; defaults retain the released protocol."""
+
+    sessions_per_tree: int = UNITS_PER_TREE
+    summary_top_k: int = TOP_SUMMARIES
+    dense_top_k: int = DENSE_FACTS
+    bm25_top_k: int = BM25_FACTS
+    candidate_cap: int = CANDIDATE_CAP
+    rerank_top_k: int = RERANK_TOP_K
+    embedding_dim: int = EMBEDDING_DIM
+
+    def __post_init__(self) -> None:
+        for name in ("sessions_per_tree", "candidate_cap", "rerank_top_k"):
+            if getattr(self, name) <= 0:
+                raise ValueError(f"{name} must be positive")
+        for name in ("summary_top_k", "dense_top_k", "bm25_top_k"):
+            if getattr(self, name) < 0:
+                raise ValueError(f"{name} must be non-negative")
+        if not (self.summary_top_k or self.dense_top_k or self.bm25_top_k):
+            raise ValueError("at least one retrieval channel must be enabled")
+        if self.candidate_cap > 500:
+            raise ValueError("candidate_cap exceeds the reranker limit of 500")
+        if self.rerank_top_k > self.candidate_cap:
+            raise ValueError("rerank_top_k must not exceed candidate_cap")
+        if self.embedding_dim != EMBEDDING_DIM:
+            raise ValueError("this protocol uses native 3,072-dimensional embeddings")
+
+    def as_dict(self) -> dict[str, int]:
+        return asdict(self)
 
 _TOKEN_RE = re.compile(r"[a-zA-Z0-9_]+")
 _ANCHOR_RE = re.compile(
@@ -255,8 +288,11 @@ class BM25Index:
 class LongMemEvalMGTM:
     """Two-level memory with the frozen LongMemEval-s retrieval protocol."""
 
-    def __init__(self, clients: APIClients) -> None:
+    def __init__(
+        self, clients: APIClients, protocol: MemoryProtocol | None = None
+    ) -> None:
         self.clients = clients
+        self.protocol = protocol or MemoryProtocol()
         self.summaries: list[dict[str, Any]] = []
         self.facts: list[dict[str, Any]] = []
         self._bm25: BM25Index | None = None
@@ -284,8 +320,8 @@ class LongMemEvalMGTM:
         self,
         sessions: Sequence[tuple[str, Sequence[Mapping[str, Any]], str]],
     ) -> None:
-        if not sessions or len(sessions) > UNITS_PER_TREE:
-            raise ValueError("each write must contain one to three consecutive sessions")
+        if not sessions or len(sessions) > self.protocol.sessions_per_tree:
+            raise ValueError("write size must be between one and sessions_per_tree")
         label = "session" if len(sessions) == 1 else "sessions"
         prompt = WRITE_PROMPT.format(
             unit_count=len(sessions),
@@ -374,21 +410,25 @@ class LongMemEvalMGTM:
         if not self.facts:
             return ""
         query_vector = self.clients.embed([question])[0]
-        summaries = self._top_dense(self.summaries, query_vector, TOP_SUMMARIES)
+        summaries = self._top_dense(
+            self.summaries, query_vector, self.protocol.summary_top_k
+        )
         structural_ids = {
             fact_id for summary in summaries for fact_id in summary["fact_ids"]
         }
         dense_ids = {
             int(fact["id"])
-            for fact in self._top_dense(self.facts, query_vector, DENSE_FACTS)
+            for fact in self._top_dense(self.facts, query_vector, self.protocol.dense_top_k)
         }
-        lexical_ids = set(self._ensure_bm25().search(question, BM25_FACTS))
+        lexical_ids = set(self._ensure_bm25().search(question, self.protocol.bm25_top_k))
         union = structural_ids | dense_ids | lexical_ids
         candidates = [fact for fact in self.facts if fact["id"] in union]
         candidates.sort(
             key=lambda fact: _cosine(query_vector, fact["embedding"]), reverse=True
         )
-        candidates = candidates[:CANDIDATE_CAP]
+        candidates = candidates[:self.protocol.candidate_cap]
+        if not candidates:
+            return ""
         scores = self.clients.rerank(
             question,
             [fact["display_text"] for fact in candidates],
@@ -400,7 +440,7 @@ class LongMemEvalMGTM:
             fact
             for _, fact in sorted(
                 zip(scores, candidates), key=lambda pair: pair[0], reverse=True
-            )[:RERANK_TOP_K]
+            )[:self.protocol.rerank_top_k]
         ]
         summaries_by_id = {summary["id"]: summary for summary in self.summaries}
         parent_order: list[int] = []
@@ -420,24 +460,25 @@ class LongMemEvalMGTM:
     def state_dict(self) -> dict[str, Any]:
         return {
             "version": 1,
-            "protocol": {
-                "sessions_per_tree": UNITS_PER_TREE,
-                "summary_top_k": TOP_SUMMARIES,
-                "dense_top_k": DENSE_FACTS,
-                "bm25_top_k": BM25_FACTS,
-                "candidate_cap": CANDIDATE_CAP,
-                "rerank_top_k": RERANK_TOP_K,
-                "embedding_dim": EMBEDDING_DIM,
-            },
+            "protocol": self.protocol.as_dict(),
             "summaries": self.summaries,
             "facts": self.facts,
             "stats": self.stats,
         }
 
-    def load_state_dict(self, state: Mapping[str, Any]) -> None:
+    def load_state_dict(
+        self, state: Mapping[str, Any], *, allow_retrieval_override: bool = False
+    ) -> None:
         protocol = dict(state.get("protocol", {}))
         expected = self.state_dict()["protocol"]
-        if protocol != expected:
+        if allow_retrieval_override:
+            # Retrieval controls do not change the already-written forest.
+            # Keep this instance's retrieval settings, but never reuse a forest
+            # built with different grouping or embedding dimensions.
+            build_fields = ("sessions_per_tree", "embedding_dim")
+            if any(protocol.get(key) != expected[key] for key in build_fields):
+                raise ValueError("cached memory uses a different construction protocol")
+        elif protocol != expected:
             raise ValueError("cached memory uses a different retrieval protocol")
         self.summaries = list(state.get("summaries", []))
         self.facts = list(state.get("facts", []))
@@ -454,6 +495,7 @@ __all__ = [
     "DENSE_FACTS",
     "EMBEDDING_DIM",
     "LongMemEvalMGTM",
+    "MemoryProtocol",
     "RERANK_TOP_K",
     "TOP_SUMMARIES",
     "UNITS_PER_TREE",

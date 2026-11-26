@@ -1,9 +1,16 @@
 # MemEye reproduction
 
-This directory contains the minimal from-scratch MGTM reference pipeline used
-for MemEye. It rebuilds captions, local summary-to-fact trees, embeddings, and
+This directory contains a minimal from-scratch MGTM **reference** pipeline
+for MemEye, not the exact historical paper-results runner. It rebuilds captions,
+local summary-to-fact trees, embeddings, and
 retrieval results from the raw MemEye dialogues and images. Historical caches
 and paper-result artifacts are not distributed.
+
+The separate [`historical/`](historical/README.md) archive preserves the recovered
+historical choices, prompts and source excerpts with source hashes. The historical
+workflow used mixed tree versions, task-routed open-answer K and evidence
+aggregation/fused answering. Those features are not silently equated with this
+reference pipeline; consult the comparison before continuing old experiments.
 
 ## Protocol
 
@@ -103,6 +110,23 @@ python -m benchmarks.memeye.run \
 Use `--rebuild-memory` to ignore compatible tree caches. Cache and output
 locations are always caller-selected and are safe to place outside the source
 tree for an archival AAAI reproduction bundle.
+
+Memory cache validation includes the selected rounds and referenced image bytes,
+so a partial smoke run, modified source text, or replaced image cannot silently
+supply an old tree. Caption-history summaries are also cached by their complete
+prompt and model configuration. `--rebuild-memory` rebuilds trees but may reuse
+compatible lower-level caption and embedding caches; use a new cache directory
+for a completely uncached construction.
+
+Answers are checkpointed per question and independent run; MCQ answers are also
+saved after each option rotation. Restart the same command to resume. Checkpoints
+are guarded by the question, references/options, actual retrieved context, prompt
+hashes, question-image bytes and model/endpoints. Changing these inputs creates a
+new checkpoint. Add `--fresh-evaluation` to explicitly regenerate answers/judgments;
+use a new cache directory for an independently archived experiment. Resuming an
+existing run is not an additional independent repeat. The final aggregate JSON is
+written when evaluation completes; partial checkpoints remain under
+`<cache-dir>/evaluation/` if a request fails.
 
 ## Output metadata
 

@@ -1,0 +1,77 @@
+ARCHIVED SOURCE EXCERPTS: provenance evidence, not a standalone runnable module.
+Source: memeye_cost_research_20260713/eval_joint_ingest_tree.py
+
+--- Original lines 38-110 ---
+    prompt = ev.MEMEYE_JUDGE_PROMPT.format(question=question, ground_truth=gold, model_output=pred)
+    text, usage = call(JUDGE_MODEL, prompt, 400, {"type": "json_object"})
+    raw, score, reasoning = ev.parse_judge_response(text)
+    return raw, score, reasoning, usage
+
+
+def run_one(task, qa, tree):
+    qid = qa.get("question_id")
+    path = CACHE_DIR / task / f"{qid}.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if path.exists():
+        cached = json.loads(path.read_text(encoding="utf-8"))
+        if cached.get("llm_judge") is not None:
+            return cached
+    question = qa.get("question", "")
+    gold = qa.get("answer", "")
+    x, y = ev.qa_points(qa)
+    context, ids = retrieve_sota(
+        tree,
+        question,
+        top_k=ROUTE[task],
+        return_ids=True,
+        instruct=ev.MEMEYE_OPEN_RETRIEVAL_INSTRUCT,
+    )
+    usage = {}
+    if task in FUSED_TASKS:
+        planner_text, planner_usage = call(
+            WORK_MODEL,
+            STRUCTURED_FUSED_PROMPT.format(question=question, context=context),
+            1200,
+            {"type": "json_object"},
+        )
+        plan = ev.parse_json_object(planner_text)
+        pred = str(plan.get("final_answer") or "Not found in memory.").strip()
+        usage["structured_fused"] = planner_usage
+        extra = {"plan": plan}
+    else:
+        agg_prompt = sweep.FOCUSED_ANSWER_PROMPT.replace("{question}", question).replace("{context}", context)
+        agg_text, agg_usage = call(WORK_MODEL, agg_prompt, 2600, {"type": "json_object"})
+        aggregation = ev.parse_json_object(agg_text)
+        if not aggregation:
+            aggregation = {"_failed": True, "candidate_answer": "", "direct_evidence": []}
+        qa_context = sweep.render_aggregation(aggregation, context, "candidate_first")
+        qa_prompt = ev.MEMEYE_OPEN_QA_PROMPT.format(context=qa_context, question=question)
+        pred, answer_usage = call(WORK_MODEL, qa_prompt, 500)
+        usage["aggregate"] = agg_usage
+        usage["answer"] = answer_usage
+        extra = {"evidence_aggregation": aggregation}
+    raw, score, reasoning, judge_usage = judge(question, gold, pred)
+    usage["judge"] = judge_usage
+    row = {
+        "task": task,
+        "question_id": qid,
+        "x": x,
+        "y": y,
+        "question": question,
+        "gold": gold,
+        "pred": pred,
+        "retrieved_fact_ids": ids,
+        "top_k": ROUTE[task],
+        "bleu1": round(ev.bleu1(pred, gold), 4),
+        "llm_judge_raw": raw,
+        "llm_judge": score,
+        "judge_reasoning": reasoning,
+        "usage": usage,
+        **extra,
+    }
+    path.write_text(json.dumps(row, ensure_ascii=False, indent=2), encoding="utf-8")
+    return row
+
+
+def mean(rows, key):
+    values = [row[key] for row in rows if row.get(key) is not None]

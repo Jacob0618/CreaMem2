@@ -26,7 +26,7 @@ HERE = Path(__file__).resolve().parent
 CACHE = HERE / os.environ.get("SOTA_CACHE", "cache_v2")
 RESULTS = HERE / "results"; RESULTS.mkdir(exist_ok=True)
 TSV = HERE / "results_sota.tsv"
-CATMAP = {1: "single-hop", 2: "multi-hop", 3: "temporal", 4: "open-domain"}
+CATMAP = {1: "multi-hop", 2: "temporal", 3: "open-domain", 4: "single-hop"}
 QA_PROVIDER = os.environ.get("QA_PROVIDER", "gemini")  # gemini | openrouter
 QA_MODEL = os.environ.get("QA_MODEL", "gemini-2.5-flash")
 JUDGE_MODEL = "gemini-3-flash-preview"

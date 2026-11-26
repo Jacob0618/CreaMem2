@@ -1,0 +1,933 @@
+"""Thread-safe, instance-local MGTM memory for the shared evaluation harness.
+
+This module intentionally owns no API client implementation.  Production calls
+are delegated to ``agent memory/eval/gemini_client.py`` so MGTM uses the same
+Gemini models, retry/cache behavior, and global token accounting as the existing
+LongMemEval runners.
+
+The stored representation is a forest of independent two-level trees:
+
+    batch summary -> atomic fact children
+
+Each call to :meth:`MGTMSystem.ingest` creates at most one tree.  The caller is
+responsible for constructing the desired batch (for the requested LME protocol,
+five consecutive sessions).  The prompt always reports the *actual* number of
+units in the batch and explicitly forbids inventing facts to fill a short final
+batch.
+
+The default read path is the MGTM three-channel candidate union:
+
+* top-10 summaries, expanded to all their child facts;
+* top-20 facts by dense cosine similarity;
+* top-20 facts by BM25;
+* deduplicate, cosine pre-rank, and cap at 120 facts.
+
+An optional Qwen3 reranker can then retain the top 30 facts.  Without a
+reranker, ``cosine_top_k`` controls the final context size (30 by default).
+
+``state_dict`` contains only plain, pickle-safe data.  It deliberately excludes
+API keys, imported client modules, locks, and callable rerankers.
+"""
+
+from __future__ import annotations
+
+import calendar
+import copy
+import importlib
+import json
+import math
+import os
+import pickle
+import re
+import sys
+import threading
+import time
+from collections import Counter
+from datetime import date, timedelta
+from pathlib import Path
+from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
+
+
+STATE_VERSION = 1
+
+DEFAULT_WRITE_PROMPT = """You analyze a batch of {unit_count} consecutive dialogue {unit_label} and emit a 2-level memory.
+
+Output STRICT JSON: {{"batch_summary": "<3-4 sentence summary of main events/topics>",
+                     "atomic_facts": ["<fact 1>", "<fact 2>", ...]}}.
+
+CRITICAL - TIME PHRASES:
+You MUST preserve verbatim relative time expressions exactly as spoken in the atomic_facts.
+NEVER normalize them to absolute dates:
+  "last Friday" stays "last Friday"
+  "two weeks ago" stays "two weeks ago"
+  "yesterday" / "today" / "next Tuesday" stays as-is
+  "10 years ago" stays "10 years ago"
+The downstream system needs these phrases for temporal reasoning.
+
+When the supporting turn/session date is available, include its ISO anchor, e.g.:
+  "Melanie went to the pottery workshop last Friday (said on 2023-07-15)"
+
+For the batch_summary: 3-4 sentences capturing the narrative arc and main entities/events. Include the date range of the batch if known.
+
+For atomic_facts: {fact_guidance}, about 10-25 words each, with pronouns resolved and verbatim time phrases preserved. Extract only supported facts; never invent or pad facts to meet the suggested range, and allow a short final batch to contain fewer facts.
+
+Dialogue batch:
+{batch}"""
+
+QWEN_RERANK_INSTRUCTION = (
+    "Given a long-term dialogue-memory question, rank atomic memory facts by "
+    "how directly and completely they help answer the question."
+)
+
+_TOKEN_RE = re.compile(r"[a-zA-Z0-9_]+")
+_ANCHOR_RE = re.compile(r"\(said on (\d{4}-\d{2}-\d{2})(?:[^)]*)\)", re.IGNORECASE)
+_WEEKDAYS = {
+    "monday": 0,
+    "tuesday": 1,
+    "wednesday": 2,
+    "thursday": 3,
+    "friday": 4,
+    "saturday": 5,
+    "sunday": 6,
+}
+_NUMBER_WORDS = {
+    "a": 1,
+    "an": 1,
+    "one": 1,
+    "two": 2,
+    "three": 3,
+    "four": 4,
+    "five": 5,
+    "ten": 10,
+}
+
+
+def _tokens(text: str) -> List[str]:
+    return [t.lower() for t in _TOKEN_RE.findall(text or "")]
+
+
+def _cosine(a: Sequence[float], b: Sequence[float]) -> float:
+    if not a or not b or len(a) != len(b):
+        return 0.0
+    dot = math.fsum(float(x) * float(y) for x, y in zip(a, b))
+    na = math.sqrt(math.fsum(float(x) * float(x) for x in a))
+    nb = math.sqrt(math.fsum(float(y) * float(y) for y in b))
+    if na == 0.0 or nb == 0.0:
+        return 0.0
+    return dot / (na * nb)
+
+
+def _add_months(anchor: date, months: int) -> date:
+    month_index = anchor.year * 12 + (anchor.month - 1) + months
+    year, month0 = divmod(month_index, 12)
+    month = month0 + 1
+    day = min(anchor.day, calendar.monthrange(year, month)[1])
+    return date(year, month, day)
+
+
+def _add_years(anchor: date, years: int) -> date:
+    year = anchor.year + years
+    day = min(anchor.day, calendar.monthrange(year, anchor.month)[1])
+    return date(year, anchor.month, day)
+
+
+def resolve_relative_times(text: str, anchor: date) -> List[Tuple[str, str]]:
+    """Resolve the deterministic phrase set used by the MGTM tnorm2 layer.
+
+    Returned phrases are lower-case because matching is performed on a
+    lower-cased copy.  The original fact is never changed by this function.
+    """
+
+    out: List[Tuple[str, str]] = []
+    low = (text or "").lower()
+
+    def add(phrase: str, resolved: str) -> None:
+        out.append((phrase, resolved))
+
+    pattern = (
+        r"(\d+|a|an|one|two|three|four|five|ten)\s+"
+        r"(day|week|month|year)s?\s+ago"
+    )
+    for match in re.finditer(pattern, low):
+        raw_num = match.group(1)
+        number = int(raw_num) if raw_num.isdigit() else _NUMBER_WORDS[raw_num]
+        unit = match.group(2)
+        if unit == "day":
+            resolved_date = anchor - timedelta(days=number)
+        elif unit == "week":
+            resolved_date = anchor - timedelta(weeks=number)
+        elif unit == "month":
+            resolved_date = _add_months(anchor, -number)
+        else:
+            resolved_date = _add_years(anchor, -number)
+        rendered = str(resolved_date.year) if unit == "year" else resolved_date.isoformat()
+        add(match.group(0), rendered)
+
+    if "yesterday" in low:
+        add("yesterday", (anchor - timedelta(days=1)).isoformat())
+    if re.search(r"\btoday\b|this morning|this evening|this afternoon|tonight", low):
+        add("today", anchor.isoformat())
+    if "tomorrow" in low:
+        add("tomorrow", (anchor + timedelta(days=1)).isoformat())
+
+    for match in re.finditer(
+        r"(last|next|this)\s+"
+        r"(monday|tuesday|wednesday|thursday|friday|saturday|sunday)",
+        low,
+    ):
+        relation = match.group(1)
+        weekday = _WEEKDAYS[match.group(2)]
+        if relation == "last":
+            days = (anchor.weekday() - weekday) % 7 or 7
+            resolved_date = anchor - timedelta(days=days)
+        elif relation == "next":
+            days = (weekday - anchor.weekday()) % 7 or 7
+            resolved_date = anchor + timedelta(days=days)
+        else:
+            resolved_date = anchor + timedelta(days=weekday - anchor.weekday())
+        add(match.group(0), resolved_date.isoformat())
+
+    if "last week" in low:
+        add("last week", f"week of {(anchor - timedelta(weeks=1)).isoformat()}")
+    if "next week" in low:
+        add("next week", f"week of {(anchor + timedelta(weeks=1)).isoformat()}")
+    if "last month" in low:
+        add("last month", _add_months(anchor, -1).strftime("%Y-%m"))
+    if "next month" in low:
+        add("next month", _add_months(anchor, 1).strftime("%Y-%m"))
+    if "last year" in low:
+        add("last year", str(anchor.year - 1))
+    if re.search(r"\bthis year\b", low):
+        add("this year", str(anchor.year))
+    return out
+
+
+def temporal_display_text(text: str) -> Tuple[str, bool]:
+    """Append a deterministic display tag when both anchor and phrase exist.
+
+    The caller must embed the original ``text``.  The returned display string
+    may be used for BM25, reranking, and final context rendering.
+    """
+
+    anchor_match = _ANCHOR_RE.search(text or "")
+    if not anchor_match:
+        return text, False
+    try:
+        anchor = date.fromisoformat(anchor_match.group(1))
+    except ValueError:
+        return text, False
+    resolved = resolve_relative_times(text, anchor)
+    if not resolved:
+        return text, False
+
+    # Match the historical ``dict(res)`` behavior: the last value wins while
+    # first-insertion order is retained for duplicate phrases.
+    deduplicated: Dict[str, str] = {}
+    for phrase, value in resolved:
+        deduplicated[phrase] = value
+    tag = "; ".join(f"{phrase}={value}" for phrase, value in deduplicated.items())
+    return f"{text} [resolved: {tag}]", True
+
+
+class _BM25Index:
+    """Small BM25 implementation matching the project's k1/b defaults."""
+
+    def __init__(self, k1: float = 1.5, b: float = 0.75) -> None:
+        self.k1 = float(k1)
+        self.b = float(b)
+        self.docs: List[List[str]] = []
+        self.doc_ids: List[int] = []
+        self.doc_freq: Counter[str] = Counter()
+        self.avgdl = 0.0
+
+    def add(self, doc_id: int, text: str) -> None:
+        toks = _tokens(text)
+        self.docs.append(toks)
+        self.doc_ids.append(int(doc_id))
+        self.doc_freq.update(set(toks))
+        self.avgdl = math.fsum(len(d) for d in self.docs) / len(self.docs)
+
+    def search(self, query: str, top_n: int) -> List[Tuple[int, float]]:
+        n_docs = len(self.docs)
+        if n_docs == 0 or top_n <= 0:
+            return []
+        scores = [0.0] * n_docs
+        for term in _tokens(query):
+            df = self.doc_freq.get(term, 0)
+            if df == 0:
+                continue
+            idf = math.log((n_docs - df + 0.5) / (df + 0.5) + 1.0)
+            for index, toks in enumerate(self.docs):
+                tf = toks.count(term)
+                if tf == 0:
+                    continue
+                dl = len(toks)
+                denom = tf + self.k1 * (
+                    1.0 - self.b + self.b * dl / max(self.avgdl, 1.0)
+                )
+                scores[index] += idf * tf * (self.k1 + 1.0) / denom
+        ranked = sorted(enumerate(scores), key=lambda item: item[1], reverse=True)
+        return [
+            (self.doc_ids[index], score)
+            for index, score in ranked[:top_n]
+            if score > 0.0
+        ]
+
+
+def _load_gemini_client(eval_dir: Optional[os.PathLike[str] | str] = None) -> Any:
+    """Load the existing external client and share its global USAGE object."""
+
+    existing = sys.modules.get("gemini_client")
+    if existing is not None and hasattr(existing, "chat") and hasattr(existing, "embed"):
+        return existing
+
+    if eval_dir is None:
+        configured = os.environ.get("AGENT_MEMORY_EVAL_DIR")
+        eval_path = (
+            Path(configured).expanduser()
+            if configured
+            else Path.home() / "Desktop" / "agent memory" / "eval"
+        )
+    else:
+        eval_path = Path(eval_dir).expanduser()
+    client_file = eval_path / "gemini_client.py"
+    if not client_file.is_file():
+        raise FileNotFoundError(
+            "Could not find the shared Gemini client at "
+            f"{client_file}. Set AGENT_MEMORY_EVAL_DIR or pass eval_dir."
+        )
+    eval_text = str(eval_path.resolve())
+    if eval_text not in sys.path:
+        sys.path.insert(0, eval_text)
+    return importlib.import_module("gemini_client")
+
+
+def _parse_json_object(raw: str) -> Optional[Dict[str, Any]]:
+    text = (raw or "").strip()
+    fenced = re.search(r"```(?:json)?\s*(.*?)```", text, re.IGNORECASE | re.DOTALL)
+    if fenced:
+        text = fenced.group(1).strip()
+    try:
+        value = json.loads(text)
+        return value if isinstance(value, dict) else None
+    except (json.JSONDecodeError, TypeError):
+        pass
+    start, end = text.find("{"), text.rfind("}")
+    if start >= 0 and end > start:
+        try:
+            value = json.loads(text[start : end + 1])
+            return value if isinstance(value, dict) else None
+        except json.JSONDecodeError:
+            return None
+    return None
+
+
+def _fact_text(value: Any) -> str:
+    if isinstance(value, str):
+        return value.strip()
+    if isinstance(value, Mapping):
+        for key in ("statement", "text", "content", "fact"):
+            if value.get(key):
+                return str(value[key]).strip()
+    return ""
+
+
+class MGTMSystem:
+    """Instance-local two-level MGTM forest.
+
+    Parameters use the LME protocol by default: five sessions per externally
+    supplied chunk.  ``units_per_tree`` is descriptive/validation metadata; the
+    system does not merge, duplicate, or pad chunks internally.
+    """
+
+    name = "mgtm"
+
+    def __init__(
+        self,
+        *,
+        unit_kind: str = "session",
+        units_per_tree: int = 5,
+        write_prompt: str = DEFAULT_WRITE_PROMPT,
+        write_model: Optional[str] = None,
+        embedding_model: Optional[str] = None,
+        embedding_dim: int = 768,
+        max_write_tokens: int = 4096,
+        max_write_attempts: int = 3,
+        write_retry_backoff_s: float = 1.5,
+        use_chat_cache: bool = True,
+        temporal_grounding: bool = True,
+        top_summaries: int = 10,
+        dense_facts: int = 20,
+        bm25_facts: int = 20,
+        candidate_cap: int = 120,
+        cosine_top_k: Optional[int] = 30,
+        use_qwen_rerank: bool = False,
+        rerank_top_k: int = 30,
+        rerank_instruction: str = QWEN_RERANK_INSTRUCTION,
+        rerank_fail_open: bool = False,
+        reranker: Optional[Callable[..., Sequence[float]]] = None,
+        eval_dir: Optional[os.PathLike[str] | str] = None,
+        chat_fn: Optional[Callable[..., str]] = None,
+        embed_fn: Optional[Callable[..., Sequence[Sequence[float]]]] = None,
+    ) -> None:
+        unit_kind = unit_kind.strip().lower()
+        if unit_kind not in {"session", "turn"}:
+            raise ValueError("unit_kind must be 'session' or 'turn'")
+        if units_per_tree <= 0:
+            raise ValueError("units_per_tree must be positive")
+        if max_write_attempts <= 0:
+            raise ValueError("max_write_attempts must be positive")
+        for label, value in (
+            ("top_summaries", top_summaries),
+            ("dense_facts", dense_facts),
+            ("bm25_facts", bm25_facts),
+            ("candidate_cap", candidate_cap),
+            ("rerank_top_k", rerank_top_k),
+        ):
+            if value <= 0:
+                raise ValueError(f"{label} must be positive")
+        if cosine_top_k is not None and cosine_top_k <= 0:
+            raise ValueError("cosine_top_k must be positive or None")
+
+        client = None
+        if chat_fn is None or embed_fn is None:
+            client = _load_gemini_client(eval_dir)
+        self._chat = chat_fn or client.chat
+        self._embed = embed_fn or client.embed
+        self.write_model = write_model or getattr(client, "BACKBONE_MODEL", None)
+        self.embedding_model = embedding_model or getattr(client, "EMBED_MODEL", None)
+
+        self.unit_kind = unit_kind
+        self.units_per_tree = int(units_per_tree)
+        self.write_prompt = str(write_prompt)
+        self.embedding_dim = int(embedding_dim)
+        self.max_write_tokens = int(max_write_tokens)
+        self.max_write_attempts = int(max_write_attempts)
+        self.write_retry_backoff_s = float(write_retry_backoff_s)
+        self.use_chat_cache = bool(use_chat_cache)
+        self.temporal_grounding = bool(temporal_grounding)
+        self.top_summaries = int(top_summaries)
+        self.dense_facts = int(dense_facts)
+        self.bm25_facts = int(bm25_facts)
+        self.candidate_cap = int(candidate_cap)
+        self.cosine_top_k = None if cosine_top_k is None else int(cosine_top_k)
+        self.use_qwen_rerank = bool(use_qwen_rerank)
+        self.rerank_top_k = int(rerank_top_k)
+        self.rerank_instruction = str(rerank_instruction)
+        self.rerank_fail_open = bool(rerank_fail_open)
+        self._reranker = reranker
+        self._lock = threading.RLock()
+        self.reset("default")
+
+    def reset(self, context_id: str) -> None:
+        with self._lock:
+            self.context_id = str(context_id)
+            self.summaries: List[Dict[str, Any]] = []
+            self.facts: List[Dict[str, Any]] = []
+            self._bm25: Optional[_BM25Index] = None
+            self._index_dirty = True
+            self._stats: Dict[str, Any] = {
+                "ingest_calls": 0,
+                "write_calls": 0,
+                "write_retries": 0,
+                "write_successes": 0,
+                "write_failures": 0,
+                "parse_failures": 0,
+                "invalid_facts_failures": 0,
+                "empty_summary_failures": 0,
+                "exception_failures": 0,
+                "embed_failures": 0,
+                "query_embed_failures": 0,
+                "embed_calls": 0,
+                "embedded_texts": 0,
+                "trees": 0,
+                "summaries": 0,
+                "facts": 0,
+                "resolved_facts": 0,
+                "partial_batches": 0,
+                "overfull_batches": 0,
+                "actual_units": 0,
+                "search_calls": 0,
+                "rerank_calls": 0,
+                "rerank_failures": 0,
+                "candidate_facts_total": 0,
+                "selected_facts_total": 0,
+            }
+
+    def _render_chunk(
+        self,
+        chunk: Any,
+        unit_count: Optional[int],
+        metadata: Optional[Mapping[str, Any]],
+    ) -> Tuple[str, int, Dict[str, Any]]:
+        meta = dict(metadata or {})
+        if isinstance(chunk, str):
+            text = chunk
+        elif callable(getattr(chunk, "render", None)):
+            text = str(chunk.render())
+        else:
+            text = str(chunk)
+
+        if unit_count is None:
+            if self.unit_kind == "session" and hasattr(chunk, "block"):
+                unit_count = len(chunk.block)
+                meta.setdefault("session_ids", [str(item[2]) for item in chunk.block])
+                meta.setdefault("session_dates", [str(item[0]) for item in chunk.block])
+            elif self.unit_kind == "turn" and hasattr(chunk, "turns"):
+                unit_count = len(chunk.turns)
+            elif self.unit_kind == "session" and hasattr(chunk, "turns"):
+                # A non-LME chunk normally represents one session even when it
+                # exposes all of that session's turns.
+                unit_count = 1
+            else:
+                unit_count = 1
+        if int(unit_count) <= 0:
+            raise ValueError("unit_count must be positive")
+        if not text.strip():
+            raise ValueError("cannot ingest an empty dialogue batch")
+
+        for attr in ("session_id", "timestamp", "idx"):
+            if hasattr(chunk, attr):
+                meta.setdefault(attr, getattr(chunk, attr))
+        meta["unit_kind"] = self.unit_kind
+        meta["unit_count"] = int(unit_count)
+        meta["expected_units_per_tree"] = self.units_per_tree
+        return text, int(unit_count), meta
+
+    def _call_writer(self, prompt: str) -> Tuple[str, List[str]]:
+        last_error = "unknown writer failure"
+        for attempt in range(self.max_write_attempts):
+            self._stats["write_calls"] += 1
+            if attempt > 0:
+                self._stats["write_retries"] += 1
+            try:
+                raw = self._chat(
+                    prompt,
+                    model=self.write_model,
+                    temperature=0.0,
+                    max_tokens=self.max_write_tokens,
+                    thinking_budget=0,
+                    tag="write",
+                    use_cache=self.use_chat_cache,
+                    json_mode=True,
+                )
+            except Exception as exc:  # external client already did transport retries
+                self._stats["exception_failures"] += 1
+                last_error = f"{type(exc).__name__}: {str(exc)[-300:]}"
+            else:
+                data = _parse_json_object(raw)
+                if data is None:
+                    self._stats["parse_failures"] += 1
+                    last_error = "writer returned no valid JSON object"
+                else:
+                    summary = str(data.get("batch_summary", "") or "").strip()
+                    facts_value = data.get("atomic_facts", [])
+                    if not isinstance(facts_value, list):
+                        self._stats["invalid_facts_failures"] += 1
+                        last_error = "writer returned atomic_facts with a non-list type"
+                    else:
+                        facts = [_fact_text(value) for value in facts_value]
+                        facts = [fact for fact in facts if fact]
+                        # A root summary is required for a two-level tree. Facts
+                        # are intentionally allowed to be empty for a genuinely
+                        # low-information partial batch; we never pad them.
+                        if summary:
+                            return summary, facts
+                        self._stats["empty_summary_failures"] += 1
+                        last_error = "writer returned an empty batch_summary"
+            if attempt + 1 < self.max_write_attempts and self.write_retry_backoff_s > 0:
+                time.sleep(self.write_retry_backoff_s * (attempt + 1))
+
+        self._stats["write_failures"] += 1
+        raise RuntimeError(
+            f"MGTM write failed after {self.max_write_attempts} client calls: {last_error}"
+        )
+
+    def _embed_texts(
+        self,
+        texts: Sequence[str],
+        *,
+        task_type: str = "RETRIEVAL_DOCUMENT",
+        tag: str = "embed",
+    ) -> List[List[float]]:
+        self._stats["embed_calls"] += 1
+        self._stats["embedded_texts"] += len(texts)
+        vectors = self._embed(
+            list(texts),
+            model=self.embedding_model,
+            tag=tag,
+            task_type=task_type,
+            dim=self.embedding_dim,
+        )
+        if len(vectors) != len(texts):
+            raise RuntimeError(
+                f"embedding count mismatch: requested {len(texts)}, received {len(vectors)}"
+            )
+        out: List[List[float]] = []
+        for index, vector in enumerate(vectors):
+            if vector is None:
+                raise RuntimeError(f"embedding {index} is None")
+            values = [float(value) for value in vector]
+            if not values:
+                raise RuntimeError(f"embedding {index} is empty")
+            if not all(math.isfinite(value) for value in values):
+                raise RuntimeError(f"embedding {index} contains a non-finite value")
+            out.append(values)
+        return out
+
+    def ingest(
+        self,
+        chunk: Any,
+        *,
+        unit_count: Optional[int] = None,
+        metadata: Optional[Mapping[str, Any]] = None,
+    ) -> int:
+        """Write one caller-supplied batch as one summary/fact tree.
+
+        Returns the number of nodes committed (one summary plus all facts).
+        State is committed only after both generation and embedding succeed.
+        """
+
+        with self._lock:
+            batch, actual_units, meta = self._render_chunk(chunk, unit_count, metadata)
+            self._stats["ingest_calls"] += 1
+            self._stats["actual_units"] += actual_units
+            if actual_units < self.units_per_tree:
+                self._stats["partial_batches"] += 1
+            elif actual_units > self.units_per_tree:
+                self._stats["overfull_batches"] += 1
+            unit_label = self.unit_kind if actual_units == 1 else f"{self.unit_kind}s"
+            if self.unit_kind == "turn":
+                low = max(1, math.ceil(actual_units / 2))
+                high = max(3, math.ceil(actual_units * 1.5))
+                fact_guidance = f"approximately {low}-{high} atomic statements"
+            else:
+                # Canonical MGTM uses 10-30 facts per write.  Five LME sessions
+                # are the requested write unit, so retain that writer behavior.
+                fact_guidance = "10-30 atomic statements"
+            prompt = self.write_prompt.format(
+                unit_count=actual_units,
+                unit_kind=self.unit_kind,
+                unit_label=unit_label,
+                expected_unit_count=self.units_per_tree,
+                fact_guidance=fact_guidance,
+                batch=batch,
+            )
+            summary_text, fact_texts = self._call_writer(prompt)
+            # Embed ORIGINAL facts.  Deterministic temporal annotations are
+            # stored separately as display_text and never alter dense vectors.
+            try:
+                vectors = self._embed_texts([summary_text, *fact_texts])
+            except Exception:
+                self._stats["embed_failures"] += 1
+                raise
+
+            summary_id = len(self.summaries)
+            fact_start = len(self.facts)
+            new_summary = {
+                "id": summary_id,
+                "text": summary_text,
+                "emb": vectors[0],
+                "metadata": meta,
+                "fact_ids": list(range(fact_start, fact_start + len(fact_texts))),
+            }
+            new_facts: List[Dict[str, Any]] = []
+            resolved_count = 0
+            for offset, (fact_text, vector) in enumerate(zip(fact_texts, vectors[1:])):
+                display_text = fact_text
+                resolved = False
+                if self.temporal_grounding:
+                    display_text, resolved = temporal_display_text(fact_text)
+                if resolved:
+                    resolved_count += 1
+                new_facts.append(
+                    {
+                        "id": fact_start + offset,
+                        "parent_summary_id": summary_id,
+                        "text": fact_text,
+                        "display_text": display_text,
+                        "emb": vector,
+                        "temporally_grounded": resolved,
+                    }
+                )
+
+            self.summaries.append(new_summary)
+            self.facts.extend(new_facts)
+            self._stats["write_successes"] += 1
+            self._stats["trees"] += 1
+            self._stats["summaries"] += 1
+            self._stats["facts"] += len(new_facts)
+            self._stats["resolved_facts"] += resolved_count
+            self._index_dirty = True
+            return 1 + len(new_facts)
+
+    def _ensure_bm25(self) -> _BM25Index:
+        if self._bm25 is None or self._index_dirty:
+            index = _BM25Index()
+            for fact in self.facts:
+                index.add(fact["id"], fact.get("display_text") or fact["text"])
+            self._bm25 = index
+            self._index_dirty = False
+        return self._bm25
+
+    def finalize(self) -> None:
+        with self._lock:
+            self._ensure_bm25()
+
+    @staticmethod
+    def _top_dense(
+        items: Iterable[Mapping[str, Any]],
+        query_vector: Sequence[float],
+        n: int,
+    ) -> List[Mapping[str, Any]]:
+        scored = [(_cosine(query_vector, item["emb"]), item) for item in items]
+        scored.sort(key=lambda pair: pair[0], reverse=True)
+        return [item for _, item in scored[:n]]
+
+    def _load_qwen_reranker(self) -> Callable[..., Sequence[float]]:
+        if self._reranker is not None:
+            return self._reranker
+        project_root = Path(__file__).resolve().parent.parent
+        rerank_dir = project_root / "research_loop"
+        module_path = rerank_dir / "qwen_rerank.py"
+        if not module_path.is_file():
+            raise FileNotFoundError(f"Qwen reranker module not found: {module_path}")
+        path_text = str(rerank_dir)
+        if path_text not in sys.path:
+            sys.path.insert(0, path_text)
+        self._reranker = importlib.import_module("qwen_rerank").rerank
+        return self._reranker
+
+    def _select_candidates(
+        self,
+        question: str,
+        query_vector: Sequence[float],
+    ) -> List[Dict[str, Any]]:
+        if not self.facts:
+            return []
+        top_summaries = self._top_dense(
+            self.summaries, query_vector, self.top_summaries
+        )
+        child_ids = {
+            fact_id
+            for summary in top_summaries
+            for fact_id in summary.get("fact_ids", [])
+        }
+        dense = self._top_dense(self.facts, query_vector, self.dense_facts)
+        lexical_ids = {
+            fact_id
+            for fact_id, _ in self._ensure_bm25().search(question, self.bm25_facts)
+        }
+        wanted_ids = child_ids | {fact["id"] for fact in dense} | lexical_ids
+        candidates = [fact for fact in self.facts if fact["id"] in wanted_ids]
+        candidates.sort(
+            key=lambda fact: _cosine(query_vector, fact["emb"]), reverse=True
+        )
+        return candidates[: self.candidate_cap]
+
+    def _rerank(
+        self,
+        question: str,
+        candidates: List[Dict[str, Any]],
+    ) -> List[Dict[str, Any]]:
+        should_rerank = self.use_qwen_rerank or self._reranker is not None
+        if not should_rerank:
+            return (
+                candidates
+                if self.cosine_top_k is None
+                else candidates[: self.cosine_top_k]
+            )
+        self._stats["rerank_calls"] += 1
+        try:
+            reranker = self._load_qwen_reranker()
+            documents = [fact.get("display_text") or fact["text"] for fact in candidates]
+            scores = list(reranker(question, documents, self.rerank_instruction))
+            if len(scores) != len(candidates):
+                raise RuntimeError(
+                    f"reranker returned {len(scores)} scores for {len(candidates)} facts"
+                )
+            numeric_scores = [float(score) for score in scores]
+            if not all(math.isfinite(score) for score in numeric_scores):
+                raise RuntimeError("reranker returned a non-finite score")
+            ranked = sorted(
+                zip(numeric_scores, candidates), key=lambda pair: pair[0], reverse=True
+            )
+            return [fact for _, fact in ranked[: self.rerank_top_k]]
+        except Exception:
+            self._stats["rerank_failures"] += 1
+            if not self.rerank_fail_open:
+                raise
+            return candidates[: self.rerank_top_k]
+
+    def _assemble(self, selected: Sequence[Mapping[str, Any]]) -> str:
+        summaries = {summary["id"]: summary for summary in self.summaries}
+        parent_order: List[int] = []
+        by_parent: Dict[int, List[str]] = {}
+        orphaned: List[str] = []
+        for fact in selected:
+            display_text = str(fact.get("display_text") or fact["text"])
+            parent_id = fact.get("parent_summary_id")
+            if parent_id in summaries:
+                if parent_id not in by_parent:
+                    by_parent[parent_id] = []
+                    parent_order.append(parent_id)
+                by_parent[parent_id].append(display_text)
+            else:
+                orphaned.append(display_text)
+        lines: List[str] = []
+        for parent_id in parent_order:
+            lines.append(f"[Summary] {summaries[parent_id]['text']}")
+            lines.extend(f"  - {text}" for text in by_parent[parent_id])
+        lines.extend(f"- {text}" for text in orphaned)
+        return "\n".join(lines)
+
+    def search(self, question: str) -> str:
+        with self._lock:
+            self._stats["search_calls"] += 1
+            if not self.facts:
+                return ""
+            try:
+                query_vector = self._embed_texts(
+                    [str(question)], task_type="RETRIEVAL_QUERY", tag="embed"
+                )[0]
+            except Exception:
+                self._stats["query_embed_failures"] += 1
+                raise
+            candidates = self._select_candidates(str(question), query_vector)
+            self._stats["candidate_facts_total"] += len(candidates)
+            selected = self._rerank(str(question), candidates)
+            self._stats["selected_facts_total"] += len(selected)
+            return self._assemble(selected)
+
+    def stats(self) -> Dict[str, Any]:
+        with self._lock:
+            out = copy.deepcopy(self._stats)
+            out.update(
+                {
+                    "context_id": self.context_id,
+                    "unit_kind": self.unit_kind,
+                    "units_per_tree": self.units_per_tree,
+                    "write_model": self.write_model,
+                    "embedding_model": self.embedding_model,
+                    "embedding_dim": self.embedding_dim,
+                    "temporal_grounding": self.temporal_grounding,
+                    "candidate_cap": self.candidate_cap,
+                    "cosine_top_k": self.cosine_top_k,
+                    "use_qwen_rerank": self.use_qwen_rerank,
+                    "rerank_top_k": self.rerank_top_k,
+                    "state_version": STATE_VERSION,
+                }
+            )
+            return out
+
+    def state_dict(self) -> Dict[str, Any]:
+        """Return a deep-copied, pickle-safe snapshot with no credentials."""
+
+        with self._lock:
+            return {
+                "state_version": STATE_VERSION,
+                "context_id": self.context_id,
+                "config": {
+                    "unit_kind": self.unit_kind,
+                    "units_per_tree": self.units_per_tree,
+                    "write_model": self.write_model,
+                    "embedding_model": self.embedding_model,
+                    "embedding_dim": self.embedding_dim,
+                    "temporal_grounding": self.temporal_grounding,
+                    "top_summaries": self.top_summaries,
+                    "dense_facts": self.dense_facts,
+                    "bm25_facts": self.bm25_facts,
+                    "candidate_cap": self.candidate_cap,
+                    "cosine_top_k": self.cosine_top_k,
+                    "use_qwen_rerank": self.use_qwen_rerank,
+                    "rerank_top_k": self.rerank_top_k,
+                    "rerank_instruction": self.rerank_instruction,
+                    "rerank_fail_open": self.rerank_fail_open,
+                },
+                "summaries": copy.deepcopy(self.summaries),
+                "facts": copy.deepcopy(self.facts),
+                "stats": copy.deepcopy(self._stats),
+            }
+
+    def load_state_dict(self, state: Mapping[str, Any]) -> None:
+        """Load a snapshot produced by :meth:`state_dict` and rebuild BM25."""
+
+        if int(state.get("state_version", -1)) != STATE_VERSION:
+            raise ValueError(
+                f"unsupported MGTM state version {state.get('state_version')!r}; "
+                f"expected {STATE_VERSION}"
+            )
+        summaries = copy.deepcopy(list(state.get("summaries", [])))
+        facts = copy.deepcopy(list(state.get("facts", [])))
+        summary_ids = {int(summary["id"]) for summary in summaries}
+        if len(summary_ids) != len(summaries):
+            raise ValueError("state contains duplicate summary ids")
+        fact_ids = {int(fact["id"]) for fact in facts}
+        if len(fact_ids) != len(facts):
+            raise ValueError("state contains duplicate fact ids")
+        for fact in facts:
+            if fact.get("parent_summary_id") not in summary_ids:
+                raise ValueError(
+                    f"fact {fact.get('id')} references missing parent "
+                    f"{fact.get('parent_summary_id')}"
+                )
+        config = dict(state.get("config", {}))
+        with self._lock:
+            for key in (
+                "unit_kind",
+                "units_per_tree",
+                "write_model",
+                "embedding_model",
+                "embedding_dim",
+                "temporal_grounding",
+                "top_summaries",
+                "dense_facts",
+                "bm25_facts",
+                "candidate_cap",
+                "cosine_top_k",
+                "use_qwen_rerank",
+                "rerank_top_k",
+                "rerank_instruction",
+                "rerank_fail_open",
+            ):
+                if key in config:
+                    setattr(self, key, config[key])
+            self.context_id = str(state.get("context_id", "loaded"))
+            self.summaries = summaries
+            self.facts = facts
+            loaded_stats = copy.deepcopy(dict(state.get("stats", {})))
+            for key, default in self._stats.items():
+                loaded_stats.setdefault(key, default)
+            self._stats = loaded_stats
+            self._bm25 = None
+            self._index_dirty = True
+            self._ensure_bm25()
+
+    def dump_pickle(self, destination: os.PathLike[str] | str | Any) -> None:
+        """Pickle ``state_dict`` to a path or an already-open binary stream."""
+
+        state = self.state_dict()
+        if hasattr(destination, "write"):
+            pickle.dump(state, destination, protocol=pickle.HIGHEST_PROTOCOL)
+            return
+        with open(Path(destination), "wb") as handle:
+            pickle.dump(state, handle, protocol=pickle.HIGHEST_PROTOCOL)
+
+    def load_pickle(self, source: os.PathLike[str] | str | Any) -> None:
+        """Load a pickled ``state_dict`` from a path or binary stream."""
+
+        if hasattr(source, "read"):
+            state = pickle.load(source)
+        else:
+            with open(Path(source), "rb") as handle:
+                state = pickle.load(handle)
+        self.load_state_dict(state)
+
+
+__all__ = [
+    "DEFAULT_WRITE_PROMPT",
+    "MGTMSystem",
+    "QWEN_RERANK_INSTRUCTION",
+    "resolve_relative_times",
+    "temporal_display_text",
+]
